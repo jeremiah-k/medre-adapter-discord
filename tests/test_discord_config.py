@@ -6,6 +6,28 @@ import pytest
 from medre.adapters.discord.config import DiscordConfig
 
 
+def test_registration_import_does_not_load_configuration_or_storage():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from importlib.metadata import entry_points
+
+entry = next(ep for ep in entry_points(group="medre.adapters") if ep.name == "discord")
+spec = entry.load()()
+assert spec.transport == "discord"
+assert "medre.adapters.discord.config" not in sys.modules
+assert not any(name == "medre.core.storage" or name.startswith("medre.core.storage.")
+               for name in sys.modules)
+""",
+        ],
+        check=True,
+        timeout=15,
+    )
+
+
 def test_installed_spec_and_fake_are_sdk_free():
     subprocess.run(
         [
