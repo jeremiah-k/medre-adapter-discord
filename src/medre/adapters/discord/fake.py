@@ -27,6 +27,7 @@ class FakeDiscordAdapter(AdapterContract):
     def __init__(self, adapter_id: str) -> None:
         super().__init__()
         self.adapter_id = adapter_id
+        self._capabilities = CAPABILITIES
         self.ctx: AdapterContext | None = None
 
     async def start(self, ctx: AdapterContext) -> None:

@@ -60,6 +60,7 @@ class DiscordAdapter(AdapterContract):
         super().__init__()
         self._config = config.validate()
         self.adapter_id = config.adapter_id
+        self._capabilities = CAPABILITIES
         self.ctx: AdapterContext | None = None
         self._session: DiscordSession | None = None
         self._ingress: asyncio.Task[None] | None = None
