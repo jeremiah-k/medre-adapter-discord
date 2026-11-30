@@ -19,6 +19,7 @@ from medre.core.contracts import (
     DuplicateEventError,
 )
 from medre.core.events.canonical import CanonicalEvent
+from medre.core.ingress.types import DurableIngressDeferredError
 from medre.core.rendering.renderer import RenderingResult
 
 from .config import DiscordConfig, parse_channel
@@ -29,6 +30,8 @@ if TYPE_CHECKING:
     from .session import DiscordSession
 
 INGRESS_CAPACITY = 128
+INGRESS_RETRY_BUDGET = 1.0
+INGRESS_RETRY_INTERVAL = 0.05
 
 
 def send_nonce(result: RenderingResult, channel: int, text: str) -> str:
@@ -125,10 +128,14 @@ class DiscordAdapter(AdapterContract):
         while True:
             event = await self._queue.get()
             try:
-                await self.admit_inbound(event, "live")
+                await self._admit_with_backpressure(event)
+            except asyncio.CancelledError:
+                self._dropped += 1
+                raise
             except DuplicateEventError:
                 self._ingress_error = False
             except Exception:
+                self._dropped += 1
                 if not self._ingress_error:
                     ctx.logger.warning("Discord message could not be durably admitted")
                 self._ingress_error = True
@@ -137,11 +144,31 @@ class DiscordAdapter(AdapterContract):
             finally:
                 self._queue.task_done()
 
+    async def _admit_with_backpressure(self, event: CanonicalEvent) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + INGRESS_RETRY_BUDGET
+        while True:
+            try:
+                await self.admit_inbound(event, "live")
+                return
+            except DurableIngressDeferredError:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise
+                await asyncio.sleep(min(INGRESS_RETRY_INTERVAL, remaining))
+
     async def stop(self, timeout: float = 5.0) -> None:
         self._accepting = False
         try:
             async with asyncio.timeout(timeout):
                 if self._ingress is not None:
+                    # Reserve time to close the Gateway even if the admission
+                    # sink remains backpressured throughout shutdown.
+                    try:
+                        async with asyncio.timeout(timeout - min(timeout / 2, 1.0)):
+                            await self._queue.join()
+                    except TimeoutError:
+                        pass
                     self._ingress.cancel()
                     await asyncio.gather(self._ingress, return_exceptions=True)
                     self._ingress = None
@@ -155,6 +182,7 @@ class DiscordAdapter(AdapterContract):
             while not self._queue.empty():
                 self._queue.get_nowait()
                 self._queue.task_done()
+                self._dropped += 1
 
     async def health_check(self) -> AdapterInfo:
         if not self._accepting or self._session is None:

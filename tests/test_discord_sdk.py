@@ -152,6 +152,34 @@ async def test_gateway_filter_readiness_and_rest_handoff(gateway):
     assert (await adapter.health_check()).health == "unknown"
 
 
+async def test_shutdown_drains_ingress_that_was_temporarily_deferred(gateway):
+    import hikari
+    from medre.core.ingress.types import DurableIngressDeferredError
+
+    bot, _ = gateway
+    ctx = context()
+    admitted = []
+
+    async def admit(event, provenance, *, attachment=None):
+        if not admitted:
+            admitted.append("deferred")
+            raise DurableIngressDeferredError(event.event_id, ("capacity",))
+        admitted.append(event.source_native_ref.native_message_id)
+        return AdmissionResult(event.event_id, True, provenance, "pending")
+
+    ctx.admit_inbound.side_effect = admit
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "fixture"))
+    await adapter.start(ctx)
+    listen = bot.listeners[hikari.GuildMessageCreateEvent]
+    await listen(incoming())
+    next_message = incoming()
+    next_message.message_id = 52
+    await listen(next_message)
+    await adapter.stop()
+    assert admitted == ["deferred", "51", "52"]
+    assert adapter.diagnostics()["dropped_ingress"] == 0
+
+
 async def test_privileged_intent_rejection_is_actionable_and_closes_gateway(gateway):
     import hikari
 
