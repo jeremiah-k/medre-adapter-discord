@@ -408,3 +408,82 @@ async def test_gateway_resume_and_rest_retry_over_loopback(monkeypatch):
         start_messages.set()
         trigger_resume.set()
         await runner.cleanup()
+
+
+async def test_cancelled_stop_retires_consumer_and_gateway(gateway, monkeypatch):
+    import hikari
+
+    bot, _ = gateway
+    entered = asyncio.Event()
+
+    async def blocked(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    ctx = context()
+    ctx.admit_inbound.side_effect = blocked
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(ctx)
+    consumer = adapter._ingress
+    try:
+        await bot.listeners[hikari.GuildMessageCreateEvent](incoming())
+        await asyncio.wait_for(entered.wait(), 1)
+        draining = asyncio.Event()
+        original_join = adapter._queue.join
+
+        async def join():
+            draining.set()
+            await original_join()
+
+        monkeypatch.setattr(adapter._queue, "join", join)
+        stopping = asyncio.create_task(adapter.stop())
+        await asyncio.wait_for(draining.wait(), 1)
+        stopping.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await stopping
+        assert consumer.done()
+        assert adapter._ingress is None
+        assert adapter._session is None
+        assert not bot.is_alive
+    finally:
+        await adapter.stop()
+
+
+async def test_cancelled_native_send_checkpoints_uncertainty(gateway):
+    from medre.core.contracts.delivery import DeferredHandoffFailed
+    from medre.core.events.delivery import DeliveryAttemptProvenance
+
+    bot, _ = gateway
+    ctx = context()
+    ctx.report_delivery_feedback = AsyncMock(return_value="committed")
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(ctx)
+    entered = asyncio.Event()
+
+    async def stalled(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    bot.rest.create_message.side_effect = stalled
+    provenance = DeliveryAttemptProvenance(
+        "source", "plan", "discord_bridge", "11", "outbox", 1, "live"
+    )
+    result = RenderingResult(
+        "source", "discord_bridge", "11", {"text": "hello"},
+        attempt_provenance=provenance,
+    )
+    sending = asyncio.create_task(adapter.deliver(result))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        sending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await sending
+        ctx.report_delivery_feedback.assert_awaited_once()
+        feedback = ctx.report_delivery_feedback.await_args.args[0]
+        assert isinstance(feedback, DeferredHandoffFailed)
+        assert feedback.attempt_provenance == provenance
+        assert feedback.outcome == "permanent_failed"
+    finally:
+        sending.cancel()
+        await asyncio.gather(sending, return_exceptions=True)
+        await adapter.stop()

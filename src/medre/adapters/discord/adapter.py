@@ -18,6 +18,7 @@ from medre.core.contracts import (
     AdapterSendError,
     DuplicateEventError,
 )
+from medre.core.contracts.delivery import DeferredHandoffFailed
 from medre.core.events.canonical import CanonicalEvent
 from medre.core.ingress.types import DurableIngressDeferredError
 from medre.core.rendering.renderer import RenderingResult
@@ -161,20 +162,24 @@ class DiscordAdapter(AdapterContract):
         self._accepting = False
         try:
             async with asyncio.timeout(timeout):
-                if self._ingress is not None:
-                    # Reserve time to close the Gateway even if the admission
-                    # sink remains backpressured throughout shutdown.
+                try:
+                    if self._ingress is not None:
+                        # Leave time for Gateway cleanup even with backpressure.
+                        try:
+                            async with asyncio.timeout(timeout - min(timeout / 2, 1.0)):
+                                await self._queue.join()
+                        except TimeoutError:
+                            pass
+                finally:
                     try:
-                        async with asyncio.timeout(timeout - min(timeout / 2, 1.0)):
-                            await self._queue.join()
-                    except TimeoutError:
-                        pass
-                    self._ingress.cancel()
-                    await asyncio.gather(self._ingress, return_exceptions=True)
-                    self._ingress = None
-                if self._session is not None:
-                    await self._session.close()
-                    self._session = None
+                        if self._ingress is not None:
+                            self._ingress.cancel()
+                            await asyncio.gather(self._ingress, return_exceptions=True)
+                            self._ingress = None
+                    finally:
+                        if self._session is not None:
+                            await self._session.close()
+                            self._session = None
         except Exception:
             raise RuntimeError("Discord session did not close cleanly") from None
         finally:
@@ -221,9 +226,32 @@ class DiscordAdapter(AdapterContract):
             )
         if self._session is None or not self._accepting:
             raise AdapterSendError("Discord session is unavailable")
-        message_id = await self._session.send(
-            channel, text, send_nonce(result, channel, text)
-        )
+        provenance = result.attempt_provenance
+        ctx = self.ctx
+        sink = ctx.report_delivery_feedback if ctx is not None else None
+        try:
+            message_id = await self._session.send(
+                channel, text, send_nonce(result, channel, text)
+            )
+        except asyncio.CancelledError:
+            # The service may have accepted the request before cancellation.
+            # Core accepts exact-attempt terminal feedback while in_progress.
+            if provenance is not None and sink is not None:
+                try:
+                    async with asyncio.timeout(1.0):
+                        acknowledged = await sink(
+                            DeferredHandoffFailed(
+                                attempt_provenance=provenance,
+                                outcome="permanent_failed",
+                                error="Discord send acceptance is unknown after cancellation; inspect before replay",
+                            )
+                        )
+                    if acknowledged != "committed" and ctx is not None:
+                        ctx.logger.warning("Discord cancelled-send checkpoint was not confirmed")
+                except Exception:
+                    if ctx is not None:
+                        ctx.logger.warning("Discord cancelled-send checkpoint failed")
+            raise
         return AdapterHandoffResult(
             native_message_id=message_id,
             native_channel_id=str(channel),
