@@ -1,0 +1,30 @@
+runtime:
+  name: matrix-discord
+
+storage:
+  backend: sqlite
+
+adapters:
+  matrix:
+    matrix_bridge:
+      homeserver: "https://matrix.example.org"
+      user_id: "@medre:example.org"
+      room_allowlist:
+        - "!room:example.org"
+      encryption_mode: plaintext
+  discord:
+    discord_bridge:
+      channel_allowlist:
+        - "123456789012345678"
+
+routes:
+  matrix_discord:
+    source_adapters:
+      - matrix_bridge
+    dest_adapters:
+      - discord_bridge
+    source_room: "!room:example.org"
+    dest_channel: "123456789012345678"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]

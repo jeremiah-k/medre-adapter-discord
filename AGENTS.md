@@ -1,10 +1,8 @@
 # Repository guidelines
 
-This repository is a phase-gated seed for the Discord adapter. Runtime code
-will live under `src/medre/adapters/discord` once the Hikari Gateway and
-REST contract is qualified; platform behavior belongs to the SDK contract
-tests, not here. Read [CONTRIBUTING.md](CONTRIBUTING.md) for the phase gate
-and quality gate.
+Runtime code lives under `src/medre/adapters/discord`. Keep configuration,
+entry-point discovery, and fakes independent of Hikari. See
+[CONTRIBUTING.md](CONTRIBUTING.md) for package tests and release validation.
 
 Use the committed executable launcher for quality checks:
 
@@ -14,7 +12,7 @@ Use the committed executable launcher for quality checks:
 ```
 
 Run `.trunk/trunk upgrade` when refreshing tools, then fix and check before
-committing. Python policy lives in `pyproject.toml` once it exists; tool
+committing. Python policy lives in `pyproject.toml`, and tool
 versions live in `.trunk/trunk.yaml`. Preserve published schema bytes and
 upstream launcher bytes.
 
