@@ -101,7 +101,7 @@ async def test_gateway_filter_readiness_and_rest_handoff(gateway):
             options["intents"]
             == hikari.Intents.MESSAGE_CONTENT | hikari.Intents.GUILD_MESSAGES
         )
-        assert options["max_retries"] == 1
+        assert options["max_retries"] == 0
         assert (await adapter.health_check()).health == "healthy"
         listen = bot.listeners[hikari.GuildMessageCreateEvent]
         for rejected in (incoming("12"), incoming(bot=True), incoming(webhook=True)):
@@ -276,8 +276,12 @@ async def test_gateway_resume_and_rest_retry_over_loopback(monkeypatch):
         assert request.match_info["channel"] == "11"
         assert request.headers["Authorization"] == f"Bot {token}"
         sends.append(await request.json())
-        if len(sends) == 1:
+        if len(sends) in (1, 4):
             return web.json_response({"message": "Retry fixture"}, status=503)
+        if len(sends) in (3, 5):
+            return web.json_response(
+                {"message": "Fixture rate limit", "retry_after": 30}, status=429
+            )
         return web.json_response(message("91", bot=True))
 
     def encode_for(compression):
@@ -385,6 +389,18 @@ async def test_gateway_resume_and_rest_retry_over_loopback(monkeypatch):
             assert sends[0] == sends[1]
             assert sends[0]["allowed_mentions"] == {"parse": []}
             assert sends[0]["enforce_nonce"] is True
+            from medre.core.contracts import AdapterSendError
+
+            for event_id, transient in (("fresh-limit", True), ("retry-limit", False)):
+                request = RenderingResult(
+                    event_id, "discord_bridge", "11", {"text": "Rate limit"}
+                )
+                with pytest.raises(AdapterSendError) as error:
+                    await adapter.deliver(request)
+                assert error.value.transient is transient
+                assert error.value.retry_after_seconds == 30
+            assert len(sends) == 5
+            assert sends[3] == sends[4]
         finally:
             trigger_resume.set()
             await adapter.stop()

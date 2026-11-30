@@ -6,6 +6,7 @@ from collections.abc import Callable
 from datetime import datetime
 
 import hikari
+from aiohttp import ClientConnectionError
 from medre.core.contracts import AdapterPermanentError, AdapterSendError
 
 from .config import DiscordConfig, parse_channel
@@ -13,6 +14,8 @@ from .config import DiscordConfig, parse_channel
 START_TIMEOUT = 20
 SEND_TIMEOUT = 8
 RATE_LIMIT_WAIT = 3
+REST_RETRY_DELAY = 1.0
+RETRYABLE_HTTP_STATUSES = frozenset((500, 502, 503, 504))
 
 
 def startup_reason(exc: Exception) -> str:
@@ -46,7 +49,7 @@ class DiscordSession:
         self.bot = hikari.GatewayBot(
             config.bot_token,
             intents=hikari.Intents.MESSAGE_CONTENT | hikari.Intents.GUILD_MESSAGES,
-            max_retries=1,
+            max_retries=0,
             max_rate_limit=RATE_LIMIT_WAIT,
             banner=None,
             logs=None,
@@ -125,21 +128,9 @@ class DiscordSession:
             raise AdapterSendError("Discord Gateway is disconnected")
         try:
             async with asyncio.timeout(SEND_TIMEOUT):
-                message = await self.bot.rest.create_message(
-                    channel,
-                    text,
-                    mentions_everyone=False,
-                    mentions_reply=False,
-                    user_mentions=False,
-                    role_mentions=False,
-                    nonce=nonce,
-                )
-        except hikari.RateLimitTooLongError as exc:
-            raise AdapterSendError(
-                "Discord requested a retry delay", retry_after_seconds=exc.retry_after
-            ) from None
-        except hikari.ClientHTTPResponseError:
-            raise AdapterPermanentError("Discord rejected the message") from None
+                message = await self._create_message(channel, text, nonce)
+        except AdapterSendError:
+            raise
         except Exception:
             raise AdapterPermanentError(
                 "Discord send acceptance is unknown; inspect the channel before replay"
@@ -149,3 +140,44 @@ class DiscordSession:
                 "Discord response did not confirm the requested channel; inspect it before replay"
             )
         return str(message.id)
+
+    async def _create_message(
+        self, channel: int, text: str, nonce: str
+    ) -> hikari.Message:
+        for retry in (False, True):
+            try:
+                return await self.bot.rest.create_message(
+                    channel,
+                    text,
+                    mentions_everyone=False,
+                    mentions_reply=False,
+                    user_mentions=False,
+                    role_mentions=False,
+                    nonce=nonce,
+                )
+            except hikari.RateLimitTooLongError as exc:
+                if retry:
+                    raise AdapterSendError(
+                        "Discord send acceptance is unknown; inspect the channel before replay",
+                        transient=False,
+                        retry_after_seconds=exc.retry_after,
+                    ) from None
+                raise AdapterSendError(
+                    "Discord requested a retry delay",
+                    retry_after_seconds=exc.retry_after,
+                ) from None
+            except hikari.ClientHTTPResponseError:
+                if retry:
+                    raise
+                raise AdapterPermanentError("Discord rejected the message") from None
+            except hikari.HTTPError as exc:
+                retryable = (
+                    isinstance(exc, hikari.HTTPResponseError)
+                    and exc.status in RETRYABLE_HTTP_STATUSES
+                ) or isinstance(exc.__cause__, (TimeoutError, ClientConnectionError))
+                if retry or not retryable:
+                    raise
+            # A retry uses the same nonce. A later refusal does not establish
+            # whether Discord acted on the first submission.
+            await asyncio.sleep(REST_RETRY_DELAY)
+        raise AssertionError("both Discord send attempts exited without an outcome")
