@@ -4,6 +4,8 @@ from medre.adapter_spec import (
     ADAPTER_API_VERSION,
     AdapterSample,
     AdapterSpec,
+    NativeSetupInstructions,
+    NativeSetupStep,
     SymbolRef,
 )
 
@@ -33,6 +35,21 @@ def adapter_spec() -> AdapterSpec:
         native_namespace_reader=SymbolRef(f"{package}.events", "namespace"),
         versioned_namespace_reader=SymbolRef(f"{package}.events", "versioned"),
         attribution_projector=SymbolRef(f"{package}.events", "attribution"),
+        native_setup_instructions=NativeSetupInstructions(
+            title="Discord bot and guild text channel",
+            summary=(
+                "Create a Discord bot, enable Message Content Intent, and grant View Channel and Send Messages. "
+                "In the adapter's Matrix example, use a quoted channel ID in the allowlist and route. "
+                "Provide the bot token through the bridge's environment."
+            ),
+            steps=(
+                NativeSetupStep(
+                    "medre run --config matrix-discord.yaml",
+                    "Start the route after following the adapter setup guide and checking the configuration.",
+                    "Verify the route with a text message from each side.",
+                ),
+            ),
+        ),
         sample_config=SymbolRef(f"{package}.plugin", "sample_config"),
         support_secret_fields=("bot_token",),
         support_endpoint_fields=("channel_allowlist",),

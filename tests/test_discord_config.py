@@ -1,3 +1,4 @@
+import subprocess
 import sys
 from importlib.metadata import entry_points
 
@@ -40,3 +41,31 @@ def test_token_is_absent_from_config_repr():
     assert "example-secret" not in repr(
         DiscordConfig("bridge", ("1",), "example-secret")
     )
+
+
+def test_native_setup_prints_guidance_without_creating_config(tmp_path):
+    output = tmp_path / "bridge.yaml"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "medre",
+            "config",
+            "native",
+            "--transport",
+            "discord",
+            "--adapter-id",
+            "discord_bridge",
+            "--output",
+            str(output),
+        ],
+        check=True,
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        timeout=15,
+        text=True,
+    )
+    assert "Discord bot and guild text channel" in result.stdout
+    assert "medre run --config matrix-discord.yaml" in result.stdout
+    assert "Classification: informational_only" in result.stdout
+    assert not output.exists()
