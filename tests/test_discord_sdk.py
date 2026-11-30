@@ -168,38 +168,199 @@ async def test_privileged_intent_rejection_is_actionable_and_closes_gateway(gate
     assert not bot.is_alive
 
 
-async def test_hikari_serializes_enforced_nonce_and_suppressed_mentions(monkeypatch):
+async def test_gateway_resume_and_rest_retry_over_loopback(monkeypatch):
+    import json
+    import sys
+    import zlib
     from base64 import b64encode
+    from importlib import import_module
 
     import hikari
+    from aiohttp import web
 
-    from medre.adapters.discord.session import DiscordSession
+    bot_id = "123456789012345678"
+    token = f"{b64encode(bot_id.encode()).decode()}.fixture.fixture"
+    handshakes = []
+    sends = []
+    start_messages = asyncio.Event()
+    trigger_resume = asyncio.Event()
+    admitted = asyncio.Queue()
 
-    bot_id = b64encode(b"123456789012345678").decode()
-    config = DiscordConfig("discord_bridge", ("11",), f"{bot_id}.fixture.fixture")
-    session = DiscordSession(config, lambda *_: None, logging.getLogger(__name__))
-    request = AsyncMock(return_value={"id": "21"})
+    def user(user_id, *, bot=False):
+        return {
+            "id": user_id,
+            "username": "fixture",
+            "discriminator": "0",
+            "avatar": None,
+            "bot": bot,
+            "mfa_enabled": False,
+            "flags": 0,
+        }
 
-    def make_message(*_):
-        return SimpleNamespace(id=21)
+    def message(message_id, channel="11", *, bot=False):
+        return {
+            "id": message_id,
+            "channel_id": channel,
+            "guild_id": "4",
+            "author": user(bot_id if bot else "7", bot=bot),
+            "content": "Fixture",
+            "timestamp": datetime.now(UTC).isoformat(),
+            "edited_timestamp": None,
+            "tts": False,
+            "pinned": False,
+            "type": 0,
+            "flags": 0,
+            "attachments": [],
+            "embeds": [],
+            "mention_everyone": False,
+        }
 
-    rest = session.bot.rest
-    monkeypatch.setattr(type(rest), "_request", request)
-    monkeypatch.setattr(
-        hikari.impl.EntityFactoryImpl, "deserialize_message", make_message
-    )
-    nonce = "example-nonce"
-    await rest.create_message(
-        11,
-        "@everyone",
-        mentions_everyone=False,
-        mentions_reply=False,
-        user_mentions=False,
-        role_mentions=False,
-        nonce=nonce,
-    )
+    async def gateway_settings(request):
+        host = request.host
+        return web.json_response(
+            {
+                "url": f"ws://{host}/gateway",
+                "shards": 1,
+                "session_start_limit": {
+                    "total": 10,
+                    "remaining": 10,
+                    "reset_after": 1000,
+                    "max_concurrency": 1,
+                },
+            }
+        )
 
-    body = dict(request.await_args.kwargs["json"])
-    assert body["nonce"] == nonce
-    assert body["enforce_nonce"] is True
-    assert body["allowed_mentions"] == {"parse": []}
+    async def fetch_channel(request):
+        assert request.match_info["channel"] == "11"
+        return web.json_response(
+            {
+                "id": "11",
+                "type": 0,
+                "guild_id": "4",
+                "name": "fixture",
+                "permission_overwrites": [],
+                "topic": None,
+                "position": 0,
+            }
+        )
+
+    async def create_message(request):
+        assert request.match_info["channel"] == "11"
+        assert request.headers["Authorization"] == f"Bot {token}"
+        sends.append(await request.json())
+        if len(sends) == 1:
+            return web.json_response({"message": "Retry fixture"}, status=503)
+        return web.json_response(message("91", bot=True))
+
+    def encode_for(compression):
+        if compression == "zlib-stream":
+            compressor = zlib.compressobj()
+
+            def deflate(raw):
+                return compressor.compress(raw) + compressor.flush(zlib.Z_SYNC_FLUSH)
+
+            return deflate
+        assert compression == "zstd-stream"
+        module_name = (
+            "compression.zstd" if sys.version_info >= (3, 14) else "backports.zstd"
+        )
+        compressor = import_module(module_name).ZstdCompressor()
+        return lambda raw: compressor.compress(raw, compressor.FLUSH_BLOCK)
+
+    async def websocket(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        encode = encode_for(request.query["compress"])
+
+        async def push(payload):
+            await ws.send_bytes(encode(json.dumps(payload).encode()))
+
+        async def dispatch(event, seq, data):
+            await push({"op": 0, "t": event, "s": seq, "d": data})
+
+        await push({"op": 10, "d": {"heartbeat_interval": 30_000}})
+        while True:
+            frame = await ws.receive()
+            hello = json.loads(frame.data)
+            if hello["op"] != 1:
+                break
+            await push({"op": 11, "d": None})
+        handshakes.append(hello)
+        if len(handshakes) == 1:
+            await dispatch(
+                "READY",
+                1,
+                {
+                    "v": 10,
+                    "resume_gateway_url": f"ws://{request.host}/gateway",
+                    "session_id": "fixture-session",
+                    "user": user(bot_id, bot=True),
+                    "guilds": [],
+                    "application": {"id": bot_id, "flags": 0},
+                },
+            )
+            await start_messages.wait()
+            await dispatch("MESSAGE_CREATE", 2, message("31", "12"))
+            await dispatch("MESSAGE_CREATE", 3, message("32"))
+            await trigger_resume.wait()
+            await push({"op": 7, "d": None})
+        else:
+            await dispatch("RESUMED", 4, {})
+            await dispatch("MESSAGE_CREATE", 5, message("33"))
+        async for frame in ws:
+            if json.loads(frame.data)["op"] == 1:
+                await push({"op": 11, "d": None})
+        return ws
+
+    async def admit(event, provenance, *, attachment=None):
+        admitted.put_nowait(event.source_native_ref.native_message_id)
+        return AdmissionResult(event.event_id, True, provenance, "pending")
+
+    server = web.Application()
+    server.router.add_get("/gateway/bot", gateway_settings)
+    server.router.add_get("/channels/{channel}", fetch_channel)
+    server.router.add_post("/channels/{channel}/messages", create_message)
+    server.router.add_get("/gateway", websocket)
+    runner = web.AppRunner(server, shutdown_timeout=1)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        port = runner.addresses[0][1]
+        gateway_bot = hikari.GatewayBot
+
+        def loopback_gateway(token, **kwargs):
+            return gateway_bot(token, rest_url=f"http://127.0.0.1:{port}", **kwargs)
+
+        monkeypatch.setattr(hikari, "GatewayBot", loopback_gateway)
+        ctx = context()
+        ctx.admit_inbound.side_effect = admit
+        adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), token))
+        await adapter.start(ctx)
+        try:
+            start_messages.set()
+            async with asyncio.timeout(5):
+                assert await admitted.get() == "32"
+                trigger_resume.set()
+                assert await admitted.get() == "33"
+            assert [record["op"] for record in handshakes] == [2, 6]
+            assert handshakes[0]["d"]["intents"] == int(
+                hikari.Intents.GUILD_MESSAGES | hikari.Intents.MESSAGE_CONTENT
+            )
+            assert handshakes[1]["d"]["session_id"] == "fixture-session"
+            assert handshakes[1]["d"]["seq"] == 3
+            result = RenderingResult(
+                "source", "discord_bridge", "11", {"text": "@everyone"}
+            )
+            confirmed = await adapter.deliver(result)
+            assert confirmed.native_message_id == "91"
+            assert len(sends) == 2
+            assert sends[0] == sends[1]
+            assert sends[0]["allowed_mentions"] == {"parse": []}
+            assert sends[0]["enforce_nonce"] is True
+        finally:
+            trigger_resume.set()
+            await adapter.stop()
+    finally:
+        start_messages.set()
+        trigger_resume.set()
+        await runner.cleanup()

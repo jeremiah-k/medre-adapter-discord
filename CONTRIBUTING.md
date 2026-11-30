@@ -9,7 +9,7 @@ python -m pytest
 ```
 
 The SDK-free suite runs against the wheel with MEDRE installed and Hikari
-absent. The SDK suite checks the pinned Hikari boundary with test doubles for
-Discord. Before releasing, install the built wheel with released MEDRE and
-exercise the [Matrix route](docs/setup.md). Verify channel isolation, Gateway
+absent. The SDK suite runs Hikari against a loopback HTTP and Gateway
+server with synthetic credentials. Before releasing, install the built wheel
+with released MEDRE and exercise the [Matrix route](docs/setup.md). Verify channel isolation, Gateway
 resume behavior, token redaction, and a successful send in each direction.
