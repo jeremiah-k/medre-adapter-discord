@@ -1,0 +1,492 @@
+import asyncio
+import logging
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from medre.core.contracts import AdapterContext, AdapterPermanentError
+from medre.core.ingress.types import AdmissionResult
+from medre.core.rendering.renderer import RenderingResult
+
+from medre.adapters.discord.adapter import DiscordAdapter
+from medre.adapters.discord.config import DiscordConfig
+
+pytestmark = pytest.mark.sdk
+
+
+@pytest.fixture
+def gateway(monkeypatch):
+    import hikari
+
+    class Gateway:
+        is_alive = False
+
+        def __init__(self, token, **kwargs):
+            self.options = kwargs
+            self.listeners = {}
+            self.shards = {0: SimpleNamespace(is_connected=True)}
+            self.rest = SimpleNamespace(
+                fetch_channel=AsyncMock(
+                    return_value=SimpleNamespace(type=hikari.ChannelType.GUILD_TEXT)
+                ),
+                create_message=AsyncMock(
+                    return_value=SimpleNamespace(id=1234, channel_id=11)
+                ),
+            )
+            self.start_error = None
+
+        def subscribe(self, event_type, listener):
+            self.listeners[event_type] = listener
+
+        async def start(self, *, check_for_updates):
+            self.is_alive = True
+            if self.start_error:
+                raise self.start_error
+            await self.listeners[hikari.StartedEvent](None)
+
+        async def close(self):
+            self.is_alive = False
+
+        async def join(self):
+            await asyncio.Event().wait()
+
+    bot = Gateway("placeholder")
+    options = {}
+
+    def make_bot(_token, **kwargs):
+        options.update(kwargs)
+        return bot
+
+    monkeypatch.setattr(hikari, "GatewayBot", make_bot)
+    return bot, options
+
+
+def context():
+    async def admit(event, provenance, *, attachment=None):
+        return AdmissionResult(event.event_id, True, provenance, "pending")
+
+    return AdapterContext(
+        adapter_id="discord_bridge",
+        publish_inbound=AsyncMock(),
+        logger=logging.getLogger(__name__),
+        clock=lambda: datetime.now(UTC),
+        shutdown_event=asyncio.Event(),
+        admit_inbound=AsyncMock(side_effect=admit),
+    )
+
+
+def incoming(channel="11", *, bot=False, webhook=False):
+    return SimpleNamespace(
+        channel_id=int(channel),
+        message_id=51,
+        is_bot=bot,
+        is_webhook=webhook,
+        content="Example text",
+        guild_id=42,
+        message=SimpleNamespace(timestamp=datetime.now(UTC), member=None),
+        author=SimpleNamespace(id=73, display_name="Example sender"),
+    )
+
+
+async def test_gateway_filter_readiness_and_rest_handoff(gateway):
+    import hikari
+
+    bot, options = gateway
+    ctx = context()
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "example-secret"))
+    await adapter.start(ctx)
+    try:
+        assert (
+            options["intents"]
+            == hikari.Intents.MESSAGE_CONTENT | hikari.Intents.GUILD_MESSAGES
+        )
+        assert options["max_retries"] == 0
+        assert (await adapter.health_check()).health == "healthy"
+        listen = bot.listeners[hikari.GuildMessageCreateEvent]
+        for rejected in (incoming("12"), incoming(bot=True), incoming(webhook=True)):
+            await listen(rejected)
+        await listen(incoming())
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        ctx.admit_inbound.assert_awaited_once()
+        event = ctx.admit_inbound.await_args.args[0]
+        assert event.source_native_ref.native_message_id == "51"
+        assert event.source_channel_id == "11"
+
+        result = RenderingResult(
+            "source", "discord_bridge", "11", {"text": "@everyone"}
+        )
+        handoff = await adapter.deliver(result)
+        assert handoff.native_message_id == "1234"
+        assert handoff.confirmation_level == "remote_service"
+        await adapter.deliver(result)
+        first, second = bot.rest.create_message.await_args_list
+        assert first == second
+        assert first.args == (11, "@everyone")
+        assert first.kwargs == {
+            "mentions_everyone": False,
+            "mentions_reply": False,
+            "user_mentions": False,
+            "role_mentions": False,
+            "nonce": first.kwargs["nonce"],
+        }
+        assert len(first.kwargs["nonce"]) == 25
+
+        with pytest.raises(AdapterPermanentError, match="allowed channel"):
+            await adapter.deliver(
+                RenderingResult("source", "discord_bridge", "12", {"text": "x"})
+            )
+        bot.rest.create_message.side_effect = TimeoutError("example-secret")
+        with pytest.raises(
+            AdapterPermanentError, match="acceptance is unknown"
+        ) as error:
+            await adapter.deliver(result)
+        assert "example-secret" not in str(error.value)
+        assert error.value.__suppress_context__
+        bot.shards[0].is_connected = False
+        assert (await adapter.health_check()).health == "degraded"
+    finally:
+        await adapter.stop()
+    assert not bot.is_alive
+    assert (await adapter.health_check()).health == "unknown"
+
+
+async def test_shutdown_drains_ingress_that_was_temporarily_deferred(gateway):
+    import hikari
+    from medre.core.ingress.types import DurableIngressDeferredError
+
+    bot, _ = gateway
+    ctx = context()
+    admitted = []
+
+    async def admit(event, provenance, *, attachment=None):
+        if not admitted:
+            admitted.append("deferred")
+            raise DurableIngressDeferredError(event.event_id, ("capacity",))
+        admitted.append(event.source_native_ref.native_message_id)
+        return AdmissionResult(event.event_id, True, provenance, "pending")
+
+    ctx.admit_inbound.side_effect = admit
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "fixture"))
+    await adapter.start(ctx)
+    listen = bot.listeners[hikari.GuildMessageCreateEvent]
+    await listen(incoming())
+    next_message = incoming()
+    next_message.message_id = 52
+    await listen(next_message)
+    await adapter.stop()
+    assert admitted == ["deferred", "51", "52"]
+    assert adapter.diagnostics()["dropped_ingress"] == 0
+
+
+async def test_privileged_intent_rejection_is_actionable_and_closes_gateway(gateway):
+    import hikari
+
+    bot, _ = gateway
+    bot.start_error = hikari.GatewayServerClosedConnectionError(
+        reason="example-secret", code=4014, can_reconnect=False
+    )
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "example-secret"))
+    with pytest.raises(
+        RuntimeError, match="enable it in the Developer Portal"
+    ) as error:
+        await adapter.start(context())
+    assert "example-secret" not in str(error.value)
+    assert not bot.is_alive
+
+
+async def test_gateway_resume_and_rest_retry_over_loopback(monkeypatch):
+    import json
+    import sys
+    import zlib
+    from base64 import b64encode
+    from importlib import import_module
+
+    import hikari
+    from aiohttp import web
+
+    bot_id = "123456789012345678"
+    token = f"{b64encode(bot_id.encode()).decode()}.fixture.fixture"
+    handshakes = []
+    sends = []
+    start_messages = asyncio.Event()
+    trigger_resume = asyncio.Event()
+    admitted = asyncio.Queue()
+
+    def user(user_id, *, bot=False):
+        return {
+            "id": user_id,
+            "username": "fixture",
+            "discriminator": "0",
+            "avatar": None,
+            "bot": bot,
+            "mfa_enabled": False,
+            "flags": 0,
+        }
+
+    def message(message_id, channel="11", *, bot=False):
+        return {
+            "id": message_id,
+            "channel_id": channel,
+            "guild_id": "4",
+            "author": user(bot_id if bot else "7", bot=bot),
+            "content": "Fixture",
+            "timestamp": datetime.now(UTC).isoformat(),
+            "edited_timestamp": None,
+            "tts": False,
+            "pinned": False,
+            "type": 0,
+            "flags": 0,
+            "attachments": [],
+            "embeds": [],
+            "mention_everyone": False,
+        }
+
+    async def gateway_settings(request):
+        host = request.host
+        return web.json_response(
+            {
+                "url": f"ws://{host}/gateway",
+                "shards": 1,
+                "session_start_limit": {
+                    "total": 10,
+                    "remaining": 10,
+                    "reset_after": 1000,
+                    "max_concurrency": 1,
+                },
+            }
+        )
+
+    async def fetch_channel(request):
+        assert request.match_info["channel"] == "11"
+        return web.json_response(
+            {
+                "id": "11",
+                "type": 0,
+                "guild_id": "4",
+                "name": "fixture",
+                "permission_overwrites": [],
+                "topic": None,
+                "position": 0,
+            }
+        )
+
+    async def create_message(request):
+        assert request.match_info["channel"] == "11"
+        assert request.headers["Authorization"] == f"Bot {token}"
+        sends.append(await request.json())
+        if len(sends) in (1, 4):
+            return web.json_response({"message": "Retry fixture"}, status=503)
+        if len(sends) in (3, 5):
+            return web.json_response(
+                {"message": "Fixture rate limit", "retry_after": 30}, status=429
+            )
+        return web.json_response(message("91", bot=True))
+
+    def encode_for(compression):
+        if compression == "zlib-stream":
+            compressor = zlib.compressobj()
+
+            def deflate(raw):
+                return compressor.compress(raw) + compressor.flush(zlib.Z_SYNC_FLUSH)
+
+            return deflate
+        assert compression == "zstd-stream"
+        module_name = (
+            "compression.zstd" if sys.version_info >= (3, 14) else "backports.zstd"
+        )
+        compressor = import_module(module_name).ZstdCompressor()
+        return lambda raw: compressor.compress(raw, compressor.FLUSH_BLOCK)
+
+    async def websocket(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        encode = encode_for(request.query["compress"])
+
+        async def push(payload):
+            await ws.send_bytes(encode(json.dumps(payload).encode()))
+
+        async def dispatch(event, seq, data):
+            await push({"op": 0, "t": event, "s": seq, "d": data})
+
+        await push({"op": 10, "d": {"heartbeat_interval": 30_000}})
+        while True:
+            frame = await ws.receive()
+            hello = json.loads(frame.data)
+            if hello["op"] != 1:
+                break
+            await push({"op": 11, "d": None})
+        handshakes.append(hello)
+        if len(handshakes) == 1:
+            await dispatch(
+                "READY",
+                1,
+                {
+                    "v": 10,
+                    "resume_gateway_url": f"ws://{request.host}/gateway",
+                    "session_id": "fixture-session",
+                    "user": user(bot_id, bot=True),
+                    "guilds": [],
+                    "application": {"id": bot_id, "flags": 0},
+                },
+            )
+            await start_messages.wait()
+            await dispatch("MESSAGE_CREATE", 2, message("31", "12"))
+            await dispatch("MESSAGE_CREATE", 3, message("32"))
+            await trigger_resume.wait()
+            await push({"op": 7, "d": None})
+        else:
+            await dispatch("RESUMED", 4, {})
+            await dispatch("MESSAGE_CREATE", 5, message("33"))
+        async for frame in ws:
+            if json.loads(frame.data)["op"] == 1:
+                await push({"op": 11, "d": None})
+        return ws
+
+    async def admit(event, provenance, *, attachment=None):
+        admitted.put_nowait(event.source_native_ref.native_message_id)
+        return AdmissionResult(event.event_id, True, provenance, "pending")
+
+    server = web.Application()
+    server.router.add_get("/gateway/bot", gateway_settings)
+    server.router.add_get("/channels/{channel}", fetch_channel)
+    server.router.add_post("/channels/{channel}/messages", create_message)
+    server.router.add_get("/gateway", websocket)
+    runner = web.AppRunner(server, shutdown_timeout=1)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        port = runner.addresses[0][1]
+        gateway_bot = hikari.GatewayBot
+
+        def loopback_gateway(token, **kwargs):
+            return gateway_bot(token, rest_url=f"http://127.0.0.1:{port}", **kwargs)
+
+        monkeypatch.setattr(hikari, "GatewayBot", loopback_gateway)
+        ctx = context()
+        ctx.admit_inbound.side_effect = admit
+        adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), token))
+        await adapter.start(ctx)
+        try:
+            start_messages.set()
+            async with asyncio.timeout(5):
+                assert await admitted.get() == "32"
+                trigger_resume.set()
+                assert await admitted.get() == "33"
+            assert [record["op"] for record in handshakes] == [2, 6]
+            assert handshakes[0]["d"]["intents"] == int(
+                hikari.Intents.GUILD_MESSAGES | hikari.Intents.MESSAGE_CONTENT
+            )
+            assert handshakes[1]["d"]["session_id"] == "fixture-session"
+            assert handshakes[1]["d"]["seq"] == 3
+            result = RenderingResult(
+                "source", "discord_bridge", "11", {"text": "@everyone"}
+            )
+            confirmed = await adapter.deliver(result)
+            assert confirmed.native_message_id == "91"
+            assert len(sends) == 2
+            assert sends[0] == sends[1]
+            assert sends[0]["allowed_mentions"] == {"parse": []}
+            assert sends[0]["enforce_nonce"] is True
+            from medre.core.contracts import AdapterSendError
+
+            for event_id, transient in (("fresh-limit", True), ("retry-limit", False)):
+                request = RenderingResult(
+                    event_id, "discord_bridge", "11", {"text": "Rate limit"}
+                )
+                with pytest.raises(AdapterSendError) as error:
+                    await adapter.deliver(request)
+                assert error.value.transient is transient
+                assert error.value.retry_after_seconds == 30
+            assert len(sends) == 5
+            assert sends[3] == sends[4]
+        finally:
+            trigger_resume.set()
+            await adapter.stop()
+    finally:
+        start_messages.set()
+        trigger_resume.set()
+        await runner.cleanup()
+
+
+async def test_cancelled_stop_retires_consumer_and_gateway(gateway, monkeypatch):
+    import hikari
+
+    bot, _ = gateway
+    entered = asyncio.Event()
+
+    async def blocked(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    ctx = context()
+    ctx.admit_inbound.side_effect = blocked
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(ctx)
+    consumer = adapter._ingress
+    try:
+        await bot.listeners[hikari.GuildMessageCreateEvent](incoming())
+        await asyncio.wait_for(entered.wait(), 1)
+        draining = asyncio.Event()
+        original_join = adapter._queue.join
+
+        async def join():
+            draining.set()
+            await original_join()
+
+        monkeypatch.setattr(adapter._queue, "join", join)
+        stopping = asyncio.create_task(adapter.stop())
+        await asyncio.wait_for(draining.wait(), 1)
+        stopping.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await stopping
+        assert consumer.done()
+        assert adapter._ingress is None
+        assert adapter._session is None
+        assert not bot.is_alive
+    finally:
+        await adapter.stop()
+
+
+async def test_cancelled_native_send_checkpoints_uncertainty(gateway):
+    from medre.core.contracts.delivery import DeferredHandoffFailed
+    from medre.core.events.delivery import DeliveryAttemptProvenance
+
+    bot, _ = gateway
+    ctx = context()
+    ctx.report_delivery_feedback = AsyncMock(return_value="committed")
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(ctx)
+    entered = asyncio.Event()
+
+    async def stalled(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    bot.rest.create_message.side_effect = stalled
+    provenance = DeliveryAttemptProvenance(
+        "source", "plan", "discord_bridge", "11", "outbox", 1, "live"
+    )
+    result = RenderingResult(
+        "source",
+        "discord_bridge",
+        "11",
+        {"text": "hello"},
+        attempt_provenance=provenance,
+    )
+    sending = asyncio.create_task(adapter.deliver(result))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        sending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await sending
+        ctx.report_delivery_feedback.assert_awaited_once()
+        feedback = ctx.report_delivery_feedback.await_args.args[0]
+        assert isinstance(feedback, DeferredHandoffFailed)
+        assert feedback.attempt_provenance == provenance
+        assert feedback.outcome == "permanent_failed"
+    finally:
+        sending.cancel()
+        await asyncio.gather(sending, return_exceptions=True)
+        await adapter.stop()

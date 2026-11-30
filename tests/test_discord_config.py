@@ -1,0 +1,78 @@
+import subprocess
+import sys
+
+import pytest
+
+from medre.adapters.discord.config import DiscordConfig
+
+
+def test_installed_spec_and_fake_are_sdk_free():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from importlib.metadata import entry_points
+from medre.config.model import GenericAdapterRuntimeConfig
+from medre.testing.fakes import assert_fake_contract
+from medre.adapters.discord.plugin import adapter_spec
+
+entry = next(ep for ep in entry_points(group="medre.adapters") if ep.name == "discord")
+spec = entry.load()()
+sample = spec.sample_config.load()()
+runtime = GenericAdapterRuntimeConfig.from_transport_dict(
+    "discord_test", dict(sample.config), transport="discord", config_cls=spec.config.load()
+)
+assert runtime.config.channel_allowlist == (sample.channel,)
+assert spec == adapter_spec()
+assert spec.support_secret_fields == ("bot_token",)
+assert_fake_contract(spec)
+assert "hikari" not in sys.modules
+""",
+        ],
+        check=True,
+        timeout=15,
+    )
+
+
+@pytest.mark.parametrize(
+    "channels", [(), (True,), ("001",), ("0",), ("1", "1"), ("18446744073709551616",)]
+)
+def test_invalid_channel_allowlist(channels):
+    with pytest.raises(ValueError):
+        DiscordConfig("bridge", channels).validate()
+
+
+def test_token_is_absent_from_config_repr():
+    assert "example-secret" not in repr(
+        DiscordConfig("bridge", ("1",), "example-secret")
+    )
+
+
+def test_native_setup_prints_guidance_without_creating_config(tmp_path):
+    output = tmp_path / "bridge.yaml"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "medre",
+            "config",
+            "native",
+            "--transport",
+            "discord",
+            "--adapter-id",
+            "discord_bridge",
+            "--output",
+            str(output),
+        ],
+        check=True,
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+        timeout=15,
+        text=True,
+    )
+    assert "Discord bot and guild text channel" in result.stdout
+    assert "medre run --config matrix-discord.yaml" in result.stdout
+    assert "Classification: informational_only" in result.stdout
+    assert not output.exists()
