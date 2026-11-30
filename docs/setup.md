@@ -17,8 +17,10 @@
 
 4. Set `MEDRE_ADAPTER__DISCORD_BRIDGE__BOT_TOKEN` and
    `MEDRE_ADAPTER__MATRIX_BRIDGE__ACCESS_TOKEN` in the process environment.
-   The middle part of each variable matches the adapter name in the example.
-   Keep the values in a private environment or service credential file.
+   Set `MEDRE_ADAPTER__MATRIX_BRIDGE__DEVICE_ID` to the Matrix device ID that
+   came from the same login as the access token. The middle part of each
+   variable matches the adapter name in the example. Keep credentials in a
+   private environment or service credential file.
 5. From that directory, check and start the route.
 
    ```sh
