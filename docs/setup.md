@@ -45,6 +45,7 @@
    ```sh
    medre adapters check --config matrix-discord.yaml
    medre config check --config matrix-discord.yaml
+   medre routes plan --config matrix-discord.yaml
    medre run --config matrix-discord.yaml
    ```
 
