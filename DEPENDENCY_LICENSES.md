@@ -1,16 +1,11 @@
 # Runtime dependency licenses
 
-The `LICENSE` in this repository covers original MEDRE-authored adapter code
-(MIT). It does not change the license of imported SDK code.
+The repository's original source is MIT licensed. See [LICENSE](LICENSE).
 
-This is the dependency pin-disclosure ledger: it tracks every runtime
-dependency at the version pinned in `pyproject.toml`, plus any backend the
-adapter ships or drives. The Python package does not exist yet, so there are
-no Python pins to disclose; each dependency gets an entry here when
-`pyproject.toml` first pins it. The SDK contract target recorded in the
-README (Hikari) gains its entry at that point.
+| Dependency                                       | Declared requirement | License |
+| ------------------------------------------------ | -------------------- | ------- |
+| [medre](https://pypi.org/project/medre/)         | `>=0.3,<0.4`         | MIT     |
+| [hikari](https://pypi.org/project/hikari/2.7.0/) | `==2.7.0`            | MIT     |
 
-- Review the full resolved environment and retain any required third-party
-  notices when packaging a deployment.
-
+For deployment bundles, retain notices required by the resolved dependencies.
 See [MEDRE licensing](https://github.com/jeremiah-k/medre/blob/main/docs/dev/licensing.md).
