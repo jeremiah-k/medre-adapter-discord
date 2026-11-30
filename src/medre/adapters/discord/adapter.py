@@ -247,7 +247,9 @@ class DiscordAdapter(AdapterContract):
                             )
                         )
                     if acknowledged != "committed" and ctx is not None:
-                        ctx.logger.warning("Discord cancelled-send checkpoint was not confirmed")
+                        ctx.logger.warning(
+                            "Discord cancelled-send checkpoint was not confirmed"
+                        )
                 except Exception:
                     if ctx is not None:
                         ctx.logger.warning("Discord cancelled-send checkpoint failed")

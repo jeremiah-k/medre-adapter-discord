@@ -469,7 +469,10 @@ async def test_cancelled_native_send_checkpoints_uncertainty(gateway):
         "source", "plan", "discord_bridge", "11", "outbox", 1, "live"
     )
     result = RenderingResult(
-        "source", "discord_bridge", "11", {"text": "hello"},
+        "source",
+        "discord_bridge",
+        "11",
+        {"text": "hello"},
         attempt_provenance=provenance,
     )
     sending = asyncio.create_task(adapter.deliver(result))
