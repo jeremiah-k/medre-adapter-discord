@@ -6,13 +6,15 @@
    only in the text channels it should bridge.
 2. Enable Discord's Developer Mode and copy the channel ID. Use a regular server
    text channel. Each channel belongs in `channel_allowlist` as a quoted ID.
-3. Create a private working directory and a Python environment for MEDRE.
+3. Create a private working directory and a Python 3.12 environment for the
+   Matrix example.
    Set `ADAPTER_WHEEL` to the absolute path of the selected adapter wheel.
    To build it from a source checkout, run
    `python -m pip wheel --no-deps --wheel-dir dist .` in that checkout. Copy
    [the example route](../examples/matrix-discord.yaml) to a private working
    directory. Replace the Discord channel ID in the allowlist and route,
-   then set the Matrix server, user and room values.
+   then set the Matrix server, user and room values. Use an unencrypted
+   Matrix room for this example.
 
    ```sh
    python3.12 -m venv .venv
@@ -53,6 +55,6 @@ posts are outside the route's scope.
 
 Gateway resume can redeliver a message. MEDRE deduplicates it by native channel
 and message ID. A fresh Gateway session can miss messages during an outage.
-The adapter bounds the ingress queue and exposes an overflow count. Discord
+The adapter bounds the ingress queue and counts messages dropped at ingress. Discord
 deduplicates the send nonce for a limited time. If MEDRE reports unknown send
 acceptance, check the destination before replaying the message.
