@@ -9,10 +9,10 @@ from medre.adapter_spec import (
     SymbolRef,
 )
 
-from .config import SAMPLE_CHANNEL
-
 
 def sample_config() -> AdapterSample:
+    from .config import SAMPLE_CHANNEL
+
     return AdapterSample(
         config={"channel_allowlist": [SAMPLE_CHANNEL]}, channel=SAMPLE_CHANNEL
     )
