@@ -27,7 +27,7 @@ def adapter_spec() -> AdapterSpec:
         runtime_config=None,
         adapter=SymbolRef(f"{package}.adapter", "DiscordAdapter"),
         fake_adapter=SymbolRef(f"{package}.fake", "FakeDiscordAdapter"),
-        renderer_factory=None,
+        renderer_factory=SymbolRef(f"{package}.renderer", "build_discord_renderer"),
         dependency_probe=None,
         distribution="hikari",
         import_names=("hikari",),
