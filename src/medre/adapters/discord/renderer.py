@@ -32,15 +32,14 @@ Truncation is reported in rendering metadata, never hidden.
 
 from __future__ import annotations
 
-from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Mapping, cast
 
 from medre.adapters.metadata import project_source_fields
 from medre.core.events import CanonicalEvent
 from medre.core.rendering.attribution import (
     TRUNCATABLE_RELAY_LABELS,
-    RelayAttribution,
     format_checked_relay_prefix,
+    format_default_relay_prefix,
     resolve_relay_attribution,
 )
 from medre.core.rendering.renderer import (
@@ -64,54 +63,6 @@ _TEXT_RENDERER = TextRenderer()
 # capability declaration (``CAPABILITIES.max_text_chars``) and delivery
 # gate enforce the same bound.
 TEXT_CHARS_LIMIT = 2_000
-
-# Origin codes by source platform. The tag names the ORIGIN transport of
-# a relayed message: ``[MA]`` marks a Matrix source even on a Discord
-# target.
-_ORIGIN_CODES: dict[str, str] = {
-    "matrix": "MA",
-    "bitchat": "BC",
-    "telegram": "TG",
-    "discord": "DS",
-    "meshcore": "MC",
-    "meshtastic": "MT",
-    "lxmf": "LX",
-    "xmpp": "XM",
-    "simplexchat": "SC",
-    "chatmail": "CM",
-}
-
-
-def _sender_fallback_label(attr: RelayAttribution, event: CanonicalEvent) -> str:
-    """Resolve the most human sender label available, never non-printable."""
-    sender = (
-        attr.source_sender_label
-        or attr.source_sender_short_label
-        or attr.source_sender_id
-        or event.source_transport_id
-        or event.source_adapter
-    )
-    if not sender.isprintable():
-        sender = (
-            attr.source_sender_id or event.source_transport_id or event.source_adapter
-        )
-    return sender
-
-
-def _composed_default_template(attr: RelayAttribution) -> str:
-    """Pick the default attribution template from projected origin data.
-
-    Foreign sources carry the origin-code tag and the ``/{origin_label}``
-    segment when a label resolved; the same transport and unknown origins
-    render the untagged sender.
-    """
-    platform = attr.source_platform
-    code = _ORIGIN_CODES.get(platform) if platform is not None else None
-    if code is None or platform == "discord":
-        return "{sender}: "
-    if attr.source_origin_label:
-        return f"[{code}] {{sender}}/{{origin_label}}: "
-    return f"[{code}] {{sender}}: "
 
 
 class DiscordRenderer:
@@ -199,12 +150,13 @@ class DiscordRenderer:
                 projected_fields=projected,
             )
             if prefix_template is None:
-                sender = _sender_fallback_label(attr, event)
-                attr = replace(attr, source_sender_label=sender)
-                prefix_template = _composed_default_template(attr)
-            prefix_result = format_checked_relay_prefix(
-                prefix_template, attr, truncatable=TRUNCATABLE_RELAY_LABELS
-            )
+                prefix_result = format_default_relay_prefix(
+                    attr, target_platform=self._PLATFORM
+                )
+            else:
+                prefix_result = format_checked_relay_prefix(
+                    prefix_template, attr, truncatable=TRUNCATABLE_RELAY_LABELS
+                )
             rendered_prefix = prefix_result.rendered_prefix
             prefix_formatting_error = prefix_result.formatting_error
             prefix_vars_used = prefix_result.variables_used
@@ -247,7 +199,7 @@ class DiscordRenderer:
             )
 
         if apply_prefix:
-            metadata["relay_prefix_template"] = prefix_template
+            metadata["relay_prefix_template"] = prefix_result.template_used
             metadata["relay_prefix_rendered"] = rendered_prefix
             metadata["relay_prefix_variables_used"] = prefix_vars_used
             metadata["relay_prefix_missing_variables"] = prefix_vars_missing
