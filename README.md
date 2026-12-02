@@ -14,6 +14,10 @@ per outbound message. Outbound mentions are disabled. Direct messages, threads,
 forum posts, replies, reactions, edits, deletes, attachments, and typing
 notifications are outside this release.
 
+A message whose text budget cannot accommodate any body text with its relay
+prefix is refused. Custom templates support numeric truncation of `sender`,
+`sender_short`, and `origin_label` in Unicode code points.
+
 ## Development
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for package tests and release validation.
