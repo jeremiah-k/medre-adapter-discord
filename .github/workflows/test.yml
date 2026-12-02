@@ -44,7 +44,7 @@ jobs:
       - name: Install the wheel without the SDK
         run: |
           python -m pip wheel --no-deps --wheel-dir dist .
-          python -m pip install "medre==0.3.0" "pytest==9.2.0" "pytest-asyncio==1.5.0" "pytest-timeout==2.4.0"
+          python -m pip install "medre==0.3.1" "pytest==9.2.0" "pytest-asyncio==1.5.0" "pytest-timeout==2.4.0"
           python -m pip install --no-deps dist/*.whl
       - name: Check SDK-free discovery and configuration
         run: python -m pytest -m "not sdk"
