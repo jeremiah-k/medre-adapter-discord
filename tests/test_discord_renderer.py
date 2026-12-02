@@ -260,3 +260,31 @@ def test_config_relay_prefix_template_validation():
         ).validate()
     with pytest.raises(ValueError, match="relay_prefix"):
         replace(DiscordConfig(TARGET, (CHANNEL,)), relay_prefix=True).validate()
+
+
+@pytest.mark.parametrize(
+    "budget",
+    [
+        {"max_text_chars": len("[MA] River: ")},
+        {"max_text_bytes": len("[MA] River: ") + 1},
+    ],
+)
+async def test_budget_cannot_leave_only_attribution(renderer, budget):
+    with pytest.raises(ValueError, match="no room for the message body"):
+        await render(renderer, message(text="🌍"), **budget)
+
+
+async def test_unusable_sender_leaves_no_prefix_metadata(renderer, monkeypatch):
+    from medre.core.rendering.attribution import RelayAttribution
+
+    monkeypatch.setattr(
+        "medre.adapters.discord.renderer.resolve_relay_attribution",
+        lambda *args, **kwargs: RelayAttribution(
+            source_platform="matrix",
+            source_sender_label="\x07",
+            source_sender_short_label="   ",
+        ),
+    )
+    result = await render(renderer)
+    assert result.payload["text"] == "Hello from Matrix"
+    assert not any(key.startswith("relay_prefix_") for key in result.metadata)

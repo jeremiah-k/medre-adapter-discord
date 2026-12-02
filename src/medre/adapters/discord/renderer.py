@@ -119,6 +119,7 @@ class DiscordRenderer:
         is_fallback = ctx.delivery_strategy == "fallback_text"
 
         prefix_template = adapter_config.relay_prefix
+        has_body = bool(text)
         apply_prefix = prefix_template != "" and bool(text.strip())
         rendered_prefix = ""
         prefix_formatting_error: str | None = None
@@ -175,6 +176,8 @@ class DiscordRenderer:
         text, truncated_chars = truncate_text(text, max_text_chars=max_text_chars)
         text, truncated_bytes, _, _ = truncate_text_bytes(text, ctx.max_text_bytes)
         was_truncated = truncated_chars or truncated_bytes
+        if has_body and len(text) <= len(rendered_prefix):
+            raise ValueError("Discord text budget leaves no room for the message body")
 
         content: dict[str, object] = {"text": text}
 
@@ -198,7 +201,7 @@ class DiscordRenderer:
                 FallbackApplied, f"relation_{relation.relation_type}"
             )
 
-        if apply_prefix:
+        if apply_prefix and prefix_result.template_used:
             metadata["relay_prefix_template"] = prefix_result.template_used
             metadata["relay_prefix_rendered"] = rendered_prefix
             metadata["relay_prefix_variables_used"] = prefix_vars_used
