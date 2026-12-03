@@ -1,5 +1,9 @@
 # Set up a Discord route
 
+This guide connects one Discord conversation to a Matrix room in both
+directions. Use a test room and a bot dedicated to the bridge while you
+confirm the routes and permissions.
+
 1. Create an app and bot in the [Discord Developer Portal](https://discord.com/developers/applications).
    Enable **Message Content Intent** on the Bot page. Include the bot scope when
    installing it to the server and grant **View Channel** and **Send Messages**
@@ -7,10 +11,7 @@
 2. Enable Discord's Developer Mode and copy the channel ID. Use a regular server
    text channel. Each channel belongs in `channel_allowlist` as a quoted ID.
 3. Create a private working directory and a Python 3.12 environment for the
-   Matrix example.
-   Set `ADAPTER_WHEEL` to the absolute path of the selected adapter wheel.
-   To build it from a source checkout, run
-   `python -m pip wheel --no-deps --wheel-dir dist .` in that checkout. Copy
+   Matrix example, then install MEDRE and both adapters from PyPI. Copy
    [the example route](../examples/matrix-discord.yaml) to a private working
    directory. Replace the Discord channel ID in the allowlist and route,
    then set the Matrix server, user and room values. Use an unencrypted
@@ -19,7 +20,7 @@
    ```sh
    python3.12 -m venv .venv
    . .venv/bin/activate
-   python -m pip install "medre==0.3.0" "medre-adapter-matrix==0.3.0" "$ADAPTER_WHEEL"
+   python -m pip install medre medre-adapter-matrix medre-adapter-discord
    ```
 
 4. Set `MEDRE_ADAPTER__DISCORD_BRIDGE__BOT_TOKEN` to the token from the Bot page
