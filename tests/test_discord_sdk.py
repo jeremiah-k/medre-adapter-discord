@@ -45,6 +45,9 @@ def gateway(monkeypatch):
                 raise self.start_error
             await self.listeners[hikari.StartedEvent](None)
 
+        def get_me(self):
+            return SimpleNamespace(id=99)
+
         async def close(self):
             self.is_alive = False
 
@@ -103,6 +106,7 @@ async def test_gateway_filter_readiness_and_rest_handoff(gateway):
         )
         assert options["max_retries"] == 0
         assert (await adapter.health_check()).health == "healthy"
+        assert adapter.startup_info()["bot_id"] == "99"
         listen = bot.listeners[hikari.GuildMessageCreateEvent]
         for rejected in (incoming("12"), incoming(bot=True), incoming(webhook=True)):
             await listen(rejected)

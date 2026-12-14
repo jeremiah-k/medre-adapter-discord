@@ -43,6 +43,7 @@ class DiscordSession:
             parse_channel(channel) for channel in config.channel_allowlist
         }
         self._ready = False
+        self._self_id: int | None = None
         self.failed = False
         self._log = logger
         self._watch: asyncio.Task[None] | None = None
@@ -84,6 +85,11 @@ class DiscordSession:
         self.bot.subscribe(hikari.StartedEvent, on_started)
         self.bot.subscribe(hikari.GuildMessageCreateEvent, on_create)
 
+    @property
+    def bot_id(self) -> int | None:
+        """The public identity observed during startup, never from the token."""
+        return self._self_id
+
     async def start(self) -> None:
         async with asyncio.timeout(START_TIMEOUT):
             await self.bot.start(check_for_updates=False)
@@ -94,6 +100,8 @@ class DiscordSession:
                     raise AdapterPermanentError(
                         f"Discord channel {channel_id} must be a guild text channel"
                     )
+        me = self.bot.get_me()
+        self._self_id = int(me.id) if me is not None else None
         self._ready = True
         self._watch = asyncio.create_task(self._watch_gateway(), name="discord-gateway")
 
