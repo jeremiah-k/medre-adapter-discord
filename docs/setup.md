@@ -1,8 +1,9 @@
 # Set up a Discord route
 
-This guide connects one Discord conversation to a Matrix room in both
-directions. Use a test room and a bot dedicated to the bridge while you
-confirm the routes and permissions.
+This guide connects one Discord server text channel to a second MEDRE
+conversation, such as a Matrix room, a Telegram group, or a radio channel.
+Use a test channel and a bot dedicated to the bridge while you confirm the
+routes and permissions.
 
 1. Create an app and bot in the [Discord Developer Portal](https://discord.com/developers/applications).
    Enable **Message Content Intent** on the Bot page. Include the bot scope when
@@ -10,44 +11,76 @@ confirm the routes and permissions.
    only in the text channels it should bridge.
 2. Enable Discord's Developer Mode and copy the channel ID. Use a regular server
    text channel. Each channel belongs in `channel_allowlist` as a quoted ID.
-3. Create a private working directory and a Python 3.12 environment for the
-   Matrix example, then install MEDRE and both adapters from PyPI. Copy
-   [the example route](../examples/matrix-discord.yaml) to a private working
-   directory. Replace the Discord channel ID in the allowlist and route,
-   then set the Matrix server, user and room values. Use an unencrypted
-   Matrix room for this example.
+3. Install MEDRE and the Discord adapter. With
+   [uv](https://docs.astral.sh/uv/getting-started/installation/), install MEDRE
+   as a tool and add the adapter to MEDRE's managed environment:
 
    ```sh
-   python3.12 -m venv .venv
-   . .venv/bin/activate
-   python -m pip install medre medre-adapter-matrix medre-adapter-discord
+   uv tool install medre
+   medre adapters install discord
    ```
 
-4. Set `MEDRE_ADAPTER__DISCORD_BRIDGE__BOT_TOKEN` to the token from the Bot page
-   in the process environment.
-   Sign in to a dedicated Matrix account with access to the room. Keep its
-   credentials and the bridge state in private directories.
+   The Discord adapter supports Python 3.11 through 3.15, and MEDRE requires
+   Python 3.11 or later. To manage the Python environment yourself instead,
+   install both distributions from PyPI:
 
    ```sh
-   umask 077
-   export MEDRE_HOME="$PWD/medre-state"
-   export XDG_CONFIG_HOME="$PWD/medre-config"
-   medre adapter matrix auth login
+   python -m pip install medre medre-adapter-discord
    ```
 
-   Enter the Matrix account and password when prompted. If the homeserver
-   needs an explicit HTTPS URL, use `--homeserver URL --user MXID --password-stdin`
-   and supply the password from a private file or secret manager. The
-   command stores the access token and device ID together in the private
-   config directory for the runtime to load.
+4. Author a `connections.yaml` in a private working directory. Replace the
+   channel ID with the one you copied:
 
-5. Check and start the route from the working directory.
+   ```yaml
+   adapters:
+     discord:
+       discord_bridge:
+         channel_allowlist:
+           - "123456789012345678"
+
+   routes: {}
+   ```
+
+   Keep the bot token out of the file. Set
+   `MEDRE_ADAPTER__DISCORD_BRIDGE__BOT_TOKEN` in the process environment,
+   keyed to the `discord_bridge` instance name, using the token from the
+   Bot page in the Developer Portal.
+
+5. Add the second conversation's connection to the same `connections.yaml`,
+   following that adapter's setup guide. MEDRE's
+   [transport setup guides](https://github.com/jeremiah-k/medre/blob/main/docs/ops/transport-setup/README.md)
+   cover the per-transport preparation. Guided commands write a new file and
+   never overwrite one. An adapter that declares an offline native form
+   collects its connection through prompts and extends the draft into a new
+   file:
 
    ```sh
-   medre adapters check --config matrix-discord.yaml
-   medre config check --config matrix-discord.yaml
-   medre routes plan --config matrix-discord.yaml
-   medre run --config matrix-discord.yaml
+   medre config native --transport SECOND --adapter-id SECOND_ID \
+     --config connections.yaml --output connections-2.yaml
+   ```
+
+   A form-less adapter may instead declare a setup journey, which the same
+   command renders as information without writing a file; follow that
+   journey or the adapter's guide and author the connection by hand.
+   Generate the route with guided configuration against the file holding
+   both connections; it asks for the source and destination instances and
+   writes a new `bridge.yaml`:
+
+   ```sh
+   medre config bridge --config connections-2.yaml --output bridge.yaml
+   ```
+
+   [Guided bridge configuration](https://github.com/jeremiah-k/medre/blob/main/docs/ops/guided-configuration.md)
+   documents the full workflow, including one-way mapping and multiple
+   channel pairs.
+
+6. Check and start the route from the working directory.
+
+   ```sh
+   medre adapters check --config bridge.yaml
+   medre config check --config bridge.yaml
+   medre routes plan --config bridge.yaml
+   medre run --config bridge.yaml
    ```
 
 Send a text message in each direction using human accounts. Send a message
@@ -57,6 +90,18 @@ posts are outside the route's scope.
 
 Gateway resume can redeliver a message. MEDRE deduplicates it by native channel
 and message ID. A fresh Gateway session can miss messages during an outage.
-The adapter bounds the ingress queue and counts messages dropped at ingress. Discord
-deduplicates the send nonce for a limited time. If MEDRE reports unknown send
-acceptance, check the destination before replaying the message.
+The adapter bounds the ingress queue and counts messages dropped at ingress.
+Discord deduplicates the send nonce for a limited time. If MEDRE reports
+unknown send acceptance, check the destination before replaying the message.
+
+## Optional: a worked Matrix example
+
+[`examples/matrix-discord.yaml`](../examples/matrix-discord.yaml) pairs a
+Discord channel with a Matrix room in both directions. Use it as a reference
+or a starting point: install the Matrix adapter as well, copy the example
+into the working directory, and replace the Discord channel ID and the Matrix
+server, user and room values. Use an unencrypted Matrix room. The Matrix
+adapter requires Python 3.12 or later, and its
+[setup guide](https://github.com/jeremiah-k/medre-adapter-matrix/blob/main/docs/setup.md)
+covers account provisioning. Set the bot token as in step 4, then run the
+step 6 checks against the copied file before starting MEDRE.

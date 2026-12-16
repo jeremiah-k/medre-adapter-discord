@@ -1,3 +1,5 @@
+import os
+import pty
 import subprocess
 import sys
 
@@ -72,29 +74,35 @@ def test_token_is_absent_from_config_repr():
     )
 
 
-def test_native_setup_prints_guidance_without_creating_config(tmp_path):
+def test_native_setup_reports_no_provider_prompts(tmp_path):
+    """Discord declares no native form, so core reports the absence cleanly."""
     output = tmp_path / "bridge.yaml"
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "medre",
-            "config",
-            "native",
-            "--transport",
-            "discord",
-            "--adapter-id",
-            "discord_bridge",
-            "--output",
-            str(output),
-        ],
-        check=True,
-        capture_output=True,
-        stdin=subprocess.DEVNULL,
-        timeout=15,
-        text=True,
-    )
-    assert "Discord bot and guild text channel" in result.stdout
-    assert "medre run --config matrix-discord.yaml" in result.stdout
-    assert "Classification: informational_only" in result.stdout
+    master, slave = pty.openpty()
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "medre",
+                "config",
+                "native",
+                "--transport",
+                "discord",
+                "--adapter-id",
+                "discord_bridge",
+                "--output",
+                str(output),
+            ],
+            capture_output=True,
+            stdin=slave,
+            timeout=15,
+            text=True,
+        )
+    finally:
+        os.close(master)
+        os.close(slave)
+    assert result.returncode == 2
+    assert "has no provider-declared native setup prompts" in result.stderr
+    assert "matrix-discord" not in result.stdout
+    assert "matrix-discord" not in result.stderr
     assert not output.exists()
