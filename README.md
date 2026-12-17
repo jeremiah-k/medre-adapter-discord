@@ -29,7 +29,9 @@ You'll need a Discord bot token and the Message Content Intent. The
 [setup guide](docs/setup.md) configures the bot, authors the Discord
 connection, and pairs it with a second adapter through guided configuration.
 A [two-way Matrix example](examples/matrix-discord.yaml) is available as an
-optional worked pairing.
+optional worked pairing, and the
+[example index](examples/README.md) lists every shipped pairing template
+for this adapter.
 
 ## Messages and attribution
 

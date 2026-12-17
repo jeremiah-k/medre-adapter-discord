@@ -1,0 +1,26 @@
+runtime:
+  name: meshcore-discord
+
+storage:
+  backend: sqlite
+
+adapters:
+  meshcore:
+    meshcore_radio:
+      connection_type: tcp
+      host: 192.168.1.100
+      origin_label: MeshCore
+  discord:
+    discord_bridge:
+      channel_allowlist:
+        - "123456789012345678"
+
+routes:
+  meshcore_discord:
+    source_adapters: [meshcore_radio]
+    dest_adapters: [discord_bridge]
+    source_channel: "0"
+    dest_channel: "123456789012345678"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]

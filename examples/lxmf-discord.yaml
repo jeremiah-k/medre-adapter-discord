@@ -1,0 +1,26 @@
+runtime:
+  name: lxmf-discord
+
+storage:
+  backend: sqlite
+
+adapters:
+  lxmf:
+    lxmf_relay:
+      connection_type: reticulum
+      storage_path: /private/medre/lxmf/relay
+      origin_label: LXMF
+  discord:
+    discord_bridge:
+      channel_allowlist:
+        - "123456789012345678"
+
+routes:
+  lxmf_discord:
+    source_adapters: [lxmf_relay]
+    dest_adapters: [discord_bridge]
+    source_channel: "0123456789abcdef0123456789abcdef"
+    dest_channel: "123456789012345678"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]

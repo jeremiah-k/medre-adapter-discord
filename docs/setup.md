@@ -3,7 +3,9 @@
 This guide connects one Discord server text channel to a second MEDRE
 conversation, such as a Matrix room, a Telegram group, or a radio channel.
 Use a test channel and a bot dedicated to the bridge while you confirm the
-routes and permissions.
+routes and permissions. Complete configuration templates for many pairings
+are indexed in
+[`examples/README.md`](../examples/README.md).
 
 1. Create an app and bot in the [Discord Developer Portal](https://discord.com/developers/applications).
    Enable **Message Content Intent** on the Bot page. Include the bot scope when
