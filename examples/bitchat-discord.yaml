@@ -1,0 +1,27 @@
+runtime:
+  name: bitchat-discord
+
+storage:
+  backend: sqlite
+
+adapters:
+  bitchat:
+    nearby:
+      connection_type: subprocess
+      backend_command:
+        - /opt/litchat/litchat
+        - --headless-mesh
+  discord:
+    discord_bridge:
+      channel_allowlist:
+        - "123456789012345678"
+
+routes:
+  bitchat_discord:
+    source_adapters: [nearby]
+    dest_adapters: [discord_bridge]
+    source_channel: "#mesh"
+    dest_channel: "123456789012345678"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]

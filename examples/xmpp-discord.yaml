@@ -1,0 +1,30 @@
+runtime:
+  name: xmpp-discord
+
+storage:
+  backend: sqlite
+
+adapters:
+  xmpp:
+    xmpp_bridge:
+      jid: "bridge@example.org/medre"
+      nickname: "medre"
+      rooms:
+        - "bridge@conference.example.org"
+      peers:
+        - "friend@example.org"
+      origin_label: XMPP
+  discord:
+    discord_bridge:
+      channel_allowlist:
+        - "123456789012345678"
+
+routes:
+  xmpp_discord:
+    source_adapters: [xmpp_bridge]
+    dest_adapters: [discord_bridge]
+    source_channel: "bridge@conference.example.org"
+    dest_channel: "123456789012345678"
+    directionality: bidirectional
+    policy:
+      allowed_event_types: [message.created, message.text]
