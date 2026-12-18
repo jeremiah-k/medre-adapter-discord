@@ -20,6 +20,19 @@ from .config import SAMPLE_CHANNEL
 from .events import fake_event
 from .profile import CAPABILITIES, VERSION
 
+# One allocator per adapter id, shared at module scope, feeds ingress and
+# delivery: a new fake instance continues its adapter's namespace instead of
+# restarting it, so ids minted for one adapter never collide across instances
+# and stay unique positive decimals usable as reply targets.
+_NATIVE_IDS = {}
+
+
+def _next_native_id(adapter_id: str) -> str:
+    allocator = _NATIVE_IDS.get(adapter_id)
+    if allocator is None:
+        allocator = _NATIVE_IDS[adapter_id] = count(1)
+    return str(next(allocator))
+
 
 class FakeDiscordAdapter(AdapterContract):
     platform = "discord"
@@ -30,9 +43,6 @@ class FakeDiscordAdapter(AdapterContract):
         self.adapter_id = adapter_id
         self._capabilities = CAPABILITIES
         self.ctx: AdapterContext | None = None
-        # One allocator feeds ingress and delivery so a fake's own IDs never
-        # collide and stay unique positive decimals reusable as reply targets.
-        self._native_ids = count(1)
 
     async def start(self, ctx: AdapterContext) -> None:
         self.ctx = ctx
@@ -70,7 +80,7 @@ class FakeDiscordAdapter(AdapterContract):
             self.adapter_id,
             text,
             timestamp,
-            message_id=str(next(self._native_ids)),
+            message_id=_next_native_id(self.adapter_id),
             reply_reference=reference,
         )
 
@@ -81,7 +91,7 @@ class FakeDiscordAdapter(AdapterContract):
         # malformed payloads.
         validate_reply_target(result.payload)
         return AdapterHandoffResult(
-            native_message_id=str(next(self._native_ids)),
+            native_message_id=_next_native_id(self.adapter_id),
             native_channel_id=result.target_channel or SAMPLE_CHANNEL,
             confirmation_level="remote_service",
         )

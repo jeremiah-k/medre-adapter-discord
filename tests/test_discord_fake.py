@@ -134,3 +134,40 @@ async def test_fake_produced_id_round_trips_as_a_native_reply_target():
         assert replayed.native_message_id.isdigit()
     finally:
         await fake.stop()
+
+
+async def test_a_new_fake_instance_continues_its_adapter_id_namespace():
+    first = FakeDiscordAdapter("discord_bridge")
+    await first.start(context())
+    try:
+        first_event = first.make_event(text="hello", event_kind="message.text")
+    finally:
+        await first.stop()
+
+    second = FakeDiscordAdapter("discord_bridge")
+    await second.start(context())
+    try:
+        second_event = second.make_event(text="hello", event_kind="message.text")
+        handoff = await second.deliver(
+            RenderingResult(
+                "source", "discord_bridge", SAMPLE_CHANNEL, {"text": "hello"}
+            )
+        )
+    finally:
+        await second.stop()
+
+    # The shared module-scope allocator keys ids by adapter id, so a second
+    # instance continues that adapter's namespace instead of restarting it:
+    # canonical event ids, native references, and delivery ids minted by two
+    # instances of one adapter never collide and stay usable reply targets.
+    assert second_event.event_id != first_event.event_id
+    assert (
+        second_event.source_native_ref.native_message_id
+        != first_event.source_native_ref.native_message_id
+    )
+    assert handoff.native_message_id not in {
+        first_event.source_native_ref.native_message_id,
+        second_event.source_native_ref.native_message_id,
+    }
+    assert handoff.native_message_id.isdigit()
+    assert int(handoff.native_message_id) > 0
