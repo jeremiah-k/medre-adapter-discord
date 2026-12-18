@@ -40,8 +40,10 @@ relay prefix. The adapter also respects the route's byte budget. It supports
 regular server text channels listed in the configuration. Direct messages,
 threads, and forum posts are outside its scope.
 
-Replies, reactions, edits, deletes, attachments, and typing notifications
-are outside this release.
+A reply target that core binds to the destination channel is delivered as a
+native Discord reply; it never pings the original author, and a vanished
+target sends as a plain message. Reactions, edits, deletes, attachments, and
+typing notifications remain outside this release.
 
 A message relayed from a Matrix room can appear as `[MA] River: See you at six`. Add an
 `origin_label` to the source adapter to show a name like `[MA] River/Workshop:`.
