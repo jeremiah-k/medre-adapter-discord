@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 from datetime import datetime
 from typing import TYPE_CHECKING
 
@@ -33,6 +34,53 @@ if TYPE_CHECKING:
 INGRESS_CAPACITY = 128
 INGRESS_RETRY_BUDGET = 1.0
 INGRESS_RETRY_INTERVAL = 0.05
+
+# A native reply target is a positive Discord snowflake; anything else is a
+# malformed payload, not a guessable reference.
+_SNOWFLAKE = re.compile(r"[1-9][0-9]{0,19}")
+_SNOWFLAKE_MAX = 2**64
+_PAYLOAD_KEYS = frozenset({"text", "reply", "reply_must_exist", "mentions_reply"})
+_REPLY_FLAGS = ("reply_must_exist", "mentions_reply")
+
+
+def validate_reply_target(payload: dict[str, object]) -> str | None:
+    """Read the native reply snowflake from a rendered payload, or ``None``.
+
+    Raises :class:`AdapterPermanentError` for unexpected payload keys, a
+    malformed or non-false reply trio, or non-boolean reply flags; the
+    renderer, not delivery, owns that decision.
+    """
+    foreign = payload.keys() - _PAYLOAD_KEYS
+    if foreign:
+        raise AdapterPermanentError(
+            f"Discord payload carries unexpected keys: {', '.join(sorted(foreign))}"
+        )
+    reply = payload.get("reply")
+    if reply is not None and (
+        not isinstance(reply, str)
+        or _SNOWFLAKE.fullmatch(reply) is None
+        or int(reply) >= _SNOWFLAKE_MAX
+    ):
+        raise AdapterPermanentError(
+            "Discord reply target must be a positive snowflake string"
+        )
+    for flag in _REPLY_FLAGS:
+        value = payload.get(flag)
+        if value is not None and not isinstance(value, bool):
+            raise AdapterPermanentError(f"Discord {flag} must be a boolean")
+    reply_keys = {"reply", *_REPLY_FLAGS}
+    present = reply_keys & payload.keys()
+    if not present:
+        return None
+    if present != reply_keys or not isinstance(reply, str):
+        raise AdapterPermanentError(
+            "Discord reply payload requires reply, reply_must_exist, and mentions_reply"
+        )
+    if any(payload[flag] is not False for flag in _REPLY_FLAGS):
+        raise AdapterPermanentError(
+            "Discord reply_must_exist and mentions_reply must be false"
+        )
+    return reply
 
 
 def send_nonce(result: RenderingResult, channel: int, text: str) -> str:
@@ -106,6 +154,7 @@ class DiscordAdapter(AdapterContract):
         guild_id: str,
         author_id: str,
         author_name: str,
+        reply_reference: tuple[str, str] | None = None,
     ) -> None:
         if not self._accepting:
             return
@@ -118,6 +167,7 @@ class DiscordAdapter(AdapterContract):
             guild_id=guild_id,
             author_id=author_id,
             author_name=author_name,
+            reply_reference=reply_reference,
         )
         if self._is_stale_event(event):
             return
@@ -235,6 +285,7 @@ class DiscordAdapter(AdapterContract):
             raise AdapterPermanentError(
                 "Discord requires one nonempty text message of at most 2000 characters"
             )
+        reply_target = validate_reply_target(result.payload)
         if self._session is None or not self._accepting:
             raise AdapterSendError("Discord session is unavailable")
         provenance = result.attempt_provenance
@@ -242,7 +293,7 @@ class DiscordAdapter(AdapterContract):
         sink = ctx.report_delivery_feedback if ctx is not None else None
         try:
             message_id = await self._session.send(
-                channel, text, send_nonce(result, channel, text)
+                channel, text, send_nonce(result, channel, text), reply=reply_target
             )
         except asyncio.CancelledError:
             # The service may have accepted the request before cancellation.

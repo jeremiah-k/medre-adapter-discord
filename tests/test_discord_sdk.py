@@ -156,6 +156,112 @@ async def test_gateway_filter_readiness_and_rest_handoff(gateway):
     assert (await adapter.health_check()).health == "unknown"
 
 
+async def test_reply_payload_reaches_rest_and_preserves_nonce(gateway):
+    bot, _ = gateway
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(context())
+    try:
+        result = RenderingResult(
+            "source",
+            "discord_bridge",
+            "11",
+            {
+                "text": "hello",
+                "reply": "18446744073709551615",
+                "reply_must_exist": False,
+                "mentions_reply": False,
+            },
+        )
+        await adapter.deliver(result)
+        await adapter.deliver(result)
+        first, second = bot.rest.create_message.await_args_list
+        assert first == second
+        assert first.args == (11, "hello")
+        assert first.kwargs["reply"] == 18446744073709551615
+        assert first.kwargs["reply_must_exist"] is False
+        assert first.kwargs["mentions_reply"] is False
+        assert first.kwargs["nonce"] == second.kwargs["nonce"]
+    finally:
+        await adapter.stop()
+
+
+@pytest.mark.parametrize(
+    "reply",
+    ["", "0", "-5", " 12", "12x", "1e3", "001", True, 123, "18446744073709551616"],
+)
+async def test_malformed_reply_target_is_refused(gateway, reply):
+    bot, _ = gateway
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(context())
+    try:
+        result = RenderingResult(
+            "source", "discord_bridge", "11", {"text": "hello", "reply": reply}
+        )
+        with pytest.raises(AdapterPermanentError, match="reply"):
+            await adapter.deliver(result)
+        bot.rest.create_message.assert_not_awaited()
+    finally:
+        await adapter.stop()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"text": "hello", "reply": "12", "reply_must_exist": "yes"},
+        {"text": "hello", "reply": "12", "mentions_reply": 1},
+    ],
+)
+async def test_non_boolean_reply_flags_are_refused(gateway, payload):
+    bot, _ = gateway
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(context())
+    try:
+        with pytest.raises(AdapterPermanentError, match="boolean"):
+            await adapter.deliver(
+                RenderingResult("source", "discord_bridge", "11", payload)
+            )
+        bot.rest.create_message.assert_not_awaited()
+    finally:
+        await adapter.stop()
+
+
+@pytest.mark.parametrize(
+    "payload, match",
+    [
+        (
+            {"text": "hello", "reply": "12", "reply_must_exist": False},
+            "requires",
+        ),
+        (
+            {"text": "hello", "reply_must_exist": False, "mentions_reply": False},
+            "requires",
+        ),
+        (
+            {
+                "text": "hello",
+                "reply": "12",
+                "reply_must_exist": False,
+                "mentions_reply": True,
+            },
+            "false",
+        ),
+        ({"text": "hello", "bogus": True}, "unexpected"),
+    ],
+)
+async def test_malformed_reply_payload_shapes_are_refused(gateway, payload, match):
+    bot, _ = gateway
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(context())
+    try:
+        with pytest.raises(AdapterPermanentError, match=match):
+            await adapter.deliver(
+                RenderingResult("source", "discord_bridge", "11", payload)
+            )
+        bot.rest.create_message.assert_not_awaited()
+    finally:
+        await adapter.stop()
+
+
 async def test_shutdown_drains_ingress_that_was_temporarily_deferred(gateway):
     import hikari
     from medre.core.ingress.types import DurableIngressDeferredError
@@ -405,6 +511,34 @@ async def test_gateway_resume_and_rest_retry_over_loopback(monkeypatch):
                 assert error.value.retry_after_seconds == 30
             assert len(sends) == 5
             assert sends[3] == sends[4]
+
+            reply_result = RenderingResult(
+                "source",
+                "discord_bridge",
+                "11",
+                {
+                    "text": "Replying",
+                    "reply": "18446744073709551615",
+                    "reply_must_exist": False,
+                    "mentions_reply": False,
+                },
+            )
+            confirmed_reply = await adapter.deliver(reply_result)
+            await adapter.deliver(reply_result)
+            assert confirmed_reply.native_message_id == "91"
+            assert len(sends) == 7
+            assert sends[5] == sends[6]
+            # reply_must_exist=False maps to fail_if_not_exists=false, so a
+            # vanished target degrades to a plain message on the wire.
+            assert sends[5]["message_reference"] == {
+                "message_id": "18446744073709551615",
+                "fail_if_not_exists": False,
+            }
+            # mentions_reply=False omits replied_user; Discord's documented
+            # default for replies is no author mention.
+            assert sends[5]["allowed_mentions"] == {"parse": []}
+            assert sends[5]["enforce_nonce"] is True
+            assert sends[5]["nonce"] == sends[6]["nonce"]
         finally:
             trigger_resume.set()
             await adapter.stop()

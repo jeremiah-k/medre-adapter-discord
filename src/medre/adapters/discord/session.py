@@ -131,12 +131,14 @@ class DiscordSession:
         if self.bot.is_alive:
             await self.bot.close()
 
-    async def send(self, channel: int, text: str, nonce: str) -> str:
+    async def send(
+        self, channel: int, text: str, nonce: str, *, reply: str | None = None
+    ) -> str:
         if not self._ready or not self.connected:
             raise AdapterSendError("Discord Gateway is disconnected")
         try:
             async with asyncio.timeout(SEND_TIMEOUT):
-                message = await self._create_message(channel, text, nonce)
+                message = await self._create_message(channel, text, nonce, reply)
         except AdapterSendError:
             raise
         except Exception:
@@ -150,19 +152,23 @@ class DiscordSession:
         return str(message.id)
 
     async def _create_message(
-        self, channel: int, text: str, nonce: str
+        self, channel: int, text: str, nonce: str, reply: str | None = None
     ) -> hikari.Message:
         for retry in (False, True):
             try:
-                return await self.bot.rest.create_message(
-                    channel,
-                    text,
-                    mentions_everyone=False,
-                    mentions_reply=False,
-                    user_mentions=False,
-                    role_mentions=False,
-                    nonce=nonce,
-                )
+                kwargs: dict[str, object] = {
+                    "mentions_everyone": False,
+                    "mentions_reply": False,
+                    "user_mentions": False,
+                    "role_mentions": False,
+                    "nonce": nonce,
+                }
+                if reply is not None:
+                    # A vanished target degrades to a plain message instead of
+                    # failing the send.
+                    kwargs["reply"] = int(reply)
+                    kwargs["reply_must_exist"] = False
+                return await self.bot.rest.create_message(channel, text, **kwargs)
             except hikari.RateLimitTooLongError as exc:
                 if retry:
                     raise AdapterSendError(
