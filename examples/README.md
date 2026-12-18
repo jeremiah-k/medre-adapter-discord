@@ -30,7 +30,7 @@ Start from a two-adapter pairing that matches the transport on the other
 end, or from a multi-adapter file when one runtime serves several
 conversations at once.
 
-### Mesh and off-grid transports
+## Mesh and off-grid transports
 
 | Example                                            | Adapters             | Purpose                                                       |
 | -------------------------------------------------- | -------------------- | ------------------------------------------------------------- |
@@ -39,14 +39,14 @@ conversations at once.
 | [bitchat-discord.yaml](bitchat-discord.yaml)       | Bitchat + Discord    | Carry a Bitchat room into a Discord text channel.             |
 | [lxmf-discord.yaml](lxmf-discord.yaml)             | LXMF + Discord       | Carry an LXMF destination into a Discord text channel.        |
 
-### Privacy-focused chat transports
+## Privacy-focused chat transports
 
 | Example                                    | Adapters         | Purpose                                                       |
 | ------------------------------------------ | ---------------- | ------------------------------------------------------------- |
 | [matrix-discord.yaml](matrix-discord.yaml) | Matrix + Discord | Pair a Matrix room with a Discord channel (unencrypted room). |
 | [xmpp-discord.yaml](xmpp-discord.yaml)     | XMPP + Discord   | Pair an XMPP conference room with a Discord text channel.     |
 
-### Multi-adapter reference configurations
+## Multi-adapter reference configurations
 
 | Example                                                                                            | Adapters                                           | Purpose                                                         |
 | -------------------------------------------------------------------------------------------------- | -------------------------------------------------- | --------------------------------------------------------------- |
