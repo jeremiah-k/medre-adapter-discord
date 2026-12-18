@@ -86,13 +86,18 @@ are indexed in
    ```
 
 Send a text message in each direction using human accounts. Send a message
-from a second Discord channel where the bot can read and confirm it stays there.
+from a second Discord channel where the bot can read and confirm it stays
+there.
+
 The bot ignores bot and webhook messages. Direct messages, threads and forum
 posts are outside the route's scope.
 
-Gateway resume can redeliver a message. MEDRE deduplicates it by native channel
-and message ID. A fresh Gateway session can miss messages during an outage.
-The adapter bounds the ingress queue and counts messages dropped at ingress.
+Gateway resume can redeliver a message. MEDRE deduplicates it by native
+channel and message ID.
+
+A fresh Gateway session can miss messages during an outage. The adapter
+bounds the ingress queue and counts messages dropped at ingress.
+
 Discord deduplicates the send nonce for a limited time. If MEDRE reports
 unknown send acceptance, check the destination before replaying the message.
 
