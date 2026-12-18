@@ -195,6 +195,42 @@ async def test_reply_payload_reaches_rest_and_preserves_nonce(gateway):
         await adapter.stop()
 
 
+async def test_changed_reply_target_gets_a_fresh_nonce(gateway):
+    bot, _ = gateway
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(context())
+    try:
+        result = RenderingResult(
+            "source",
+            "discord_bridge",
+            "11",
+            {
+                "text": "hello",
+                "reply": "18446744073709551615",
+                "reply_must_exist": False,
+                "mentions_reply": False,
+            },
+        )
+        await adapter.deliver(result)
+        await adapter.deliver(result)
+        retargeted = RenderingResult(
+            "source",
+            "discord_bridge",
+            "11",
+            {**result.payload, "reply": "18446744073709551614"},
+        )
+        await adapter.deliver(retargeted)
+        first, second, third = bot.rest.create_message.await_args_list
+        # An identical retry keeps the plan's nonce; hikari enforces nonce
+        # deduplication, so a replay that resolves a different reply target
+        # under the same event id and plan must mint a fresh nonce instead.
+        assert first.kwargs["nonce"] == second.kwargs["nonce"]
+        assert third.kwargs["nonce"] != first.kwargs["nonce"]
+        assert third.kwargs["reply"] == 18446744073709551614
+    finally:
+        await adapter.stop()
+
+
 @pytest.mark.parametrize(
     "reply",
     ["", "0", "-5", " 12", "12x", "1e3", "001", True, 123, "18446744073709551616"],

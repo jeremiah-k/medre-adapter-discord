@@ -83,9 +83,15 @@ def validate_reply_target(payload: dict[str, object]) -> str | None:
     return reply
 
 
-def send_nonce(result: RenderingResult, channel: int, text: str) -> str:
+def send_nonce(
+    result: RenderingResult,
+    channel: int,
+    text: str,
+    reply_target: str | None,
+) -> str:
     # A planned send keeps its identity across attempts. Scope the nonce to the
-    # exact rendered content as well so a changed payload cannot return its predecessor.
+    # exact rendered content and its resolved reply target as well so a changed
+    # payload cannot return its predecessor under nonce deduplication.
     identity = json.dumps(
         [
             result.target_adapter,
@@ -93,6 +99,7 @@ def send_nonce(result: RenderingResult, channel: int, text: str) -> str:
             result.event_id,
             result.delivery_plan_id,
             text,
+            reply_target,
         ],
         separators=(",", ":"),
     )
@@ -293,7 +300,10 @@ class DiscordAdapter(AdapterContract):
         sink = ctx.report_delivery_feedback if ctx is not None else None
         try:
             message_id = await self._session.send(
-                channel, text, send_nonce(result, channel, text), reply=reply_target
+                channel,
+                text,
+                send_nonce(result, channel, text, reply_target),
+                reply=reply_target,
             )
         except asyncio.CancelledError:
             # The service may have accepted the request before cancellation.
