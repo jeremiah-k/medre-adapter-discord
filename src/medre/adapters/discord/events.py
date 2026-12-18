@@ -2,7 +2,6 @@
 
 from collections.abc import Mapping
 from datetime import datetime
-from itertools import count
 
 from medre.adapters.metadata import current_namespace, versioned_namespace
 from medre.core.events.canonical import (
@@ -14,10 +13,6 @@ from medre.core.events.kinds import EventKind
 from medre.core.events.metadata import EventMetadata, NativeMetadata
 
 from .config import SAMPLE_CHANNEL
-
-# Fake message IDs are unique positive decimal strings so a fake-produced
-# ID can be reused as a reply target through every snowflake gate.
-_FAKE_MESSAGE_IDS = count(1)
 
 
 def namespace(data: Mapping[str, object]) -> Mapping[str, object]:
@@ -98,12 +93,13 @@ def fake_event(
     text: str,
     timestamp: datetime,
     *,
+    message_id: str,
     reply_reference: tuple[str, str] | None = None,
 ) -> CanonicalEvent:
     return message_event(
         adapter_id,
         channel=SAMPLE_CHANNEL,
-        message_id=str(next(_FAKE_MESSAGE_IDS)),
+        message_id=message_id,
         text=text,
         timestamp=timestamp,
         guild_id="1",
