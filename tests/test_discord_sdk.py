@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from medre.core.contracts import AdapterContext, AdapterPermanentError
+from medre.core.events.canonical import NativeRef
 from medre.core.ingress.types import AdmissionResult
 from medre.core.rendering.renderer import RenderingResult
 
@@ -79,7 +80,11 @@ def context():
     )
 
 
-def incoming(channel="11", *, bot=False, webhook=False):
+def reference(type, message_id=50, channel_id=11):
+    return SimpleNamespace(type=type, id=message_id, channel_id=channel_id)
+
+
+def incoming(channel="11", *, bot=False, webhook=False, reply=None, referenced=None):
     return SimpleNamespace(
         channel_id=int(channel),
         message_id=51,
@@ -87,7 +92,12 @@ def incoming(channel="11", *, bot=False, webhook=False):
         is_webhook=webhook,
         content="Example text",
         guild_id=42,
-        message=SimpleNamespace(timestamp=datetime.now(UTC), member=None),
+        message=SimpleNamespace(
+            timestamp=datetime.now(UTC),
+            member=None,
+            message_reference=reply,
+            referenced_message=referenced,
+        ),
         author=SimpleNamespace(id=73, display_name="Example sender"),
     )
 
@@ -258,6 +268,70 @@ async def test_malformed_reply_payload_shapes_are_refused(gateway, payload, matc
                 RenderingResult("source", "discord_bridge", "11", payload)
             )
         bot.rest.create_message.assert_not_awaited()
+    finally:
+        await adapter.stop()
+
+
+async def test_inbound_reply_reference_maps_typed_relation(gateway):
+    import hikari
+    from hikari.messages import MessageReferenceType
+
+    bot, _ = gateway
+    ctx = context()
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(ctx)
+    try:
+        listen = bot.listeners[hikari.GuildMessageCreateEvent]
+        await listen(incoming(reply=reference(MessageReferenceType.DEFAULT, 50, 12)))
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        event = ctx.admit_inbound.await_args.args[0]
+        assert event.event_id == "discord:discord_bridge:11:51"
+        assert len(event.relations) == 1
+        relation = event.relations[0]
+        assert relation.relation_type == "reply"
+        assert relation.target_event_id is None
+        assert relation.target_fact is None
+        assert relation.target_native_ref == NativeRef("discord_bridge", "12", "50")
+
+        await listen(incoming())  # no reference: zero relations
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        assert ctx.admit_inbound.await_args.args[0].relations == ()
+
+        # A DEFAULT reference without a target message ID is relationless.
+        await listen(incoming(reply=reference(MessageReferenceType.DEFAULT, None, 12)))
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        assert ctx.admit_inbound.await_args.args[0].relations == ()
+    finally:
+        await adapter.stop()
+
+
+async def test_inbound_referenced_message_maps_when_reference_is_absent(gateway):
+    import hikari
+    from hikari.messages import MessageReferenceType
+
+    bot, _ = gateway
+    ctx = context()
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(ctx)
+    try:
+        listen = bot.listeners[hikari.GuildMessageCreateEvent]
+        referenced = SimpleNamespace(id=49, channel_id=11)
+        await listen(incoming(referenced=referenced))
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        relation = ctx.admit_inbound.await_args.args[0].relations[0]
+        assert relation.target_native_ref == NativeRef("discord_bridge", "11", "49")
+
+        forward = SimpleNamespace(
+            type=MessageReferenceType.FORWARD, id=50, channel_id=11
+        )
+        await listen(incoming(reply=forward))
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        assert ctx.admit_inbound.await_args.args[0].relations == ()
     finally:
         await adapter.stop()
 
