@@ -505,20 +505,9 @@ async def test_only_mutation_events_render_a_native_mutation(renderer, kind):
 async def test_an_edit_suppresses_the_native_reply_and_keeps_its_context(renderer):
     # One mutation is the payload's native operation; the reply keeps its
     # readable context in the edited body instead of a second operation the
-    # delivery gate refuses.
-    edit_fact = RelationTargetFact(
-        status="bound_owned",
-        adapter=TARGET,
-        native_channel_id=CHANNEL,
-        native_message_id="111",
-    )
-    event = replace_event(
-        mutation("edit", fact=edit_fact),
-        relations=(
-            reply(ref=NativeRef(TARGET, CHANNEL, "222")).relations[0],
-            mutation("edit", fact=edit_fact).relations[0],
-        ),
-    )
+    # delivery gate refuses. The event is the same edit-with-reply pair the
+    # budget tests exercise, so a setup change moves every test together.
+    event = edit_with_reply()
     result = await render(renderer, event, target_channel=CHANNEL)
     assert set(result.payload) == {"text", "edit"}
     assert "[replying to: Earlier topic]" in result.payload["text"]
