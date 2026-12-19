@@ -54,12 +54,13 @@ class DeleteRefused(AdapterPermanentError):
 
 
 class DeleteNotSubmitted(AdapterSendError):
-    """The delete never reached Discord, so nothing was submitted.
+    """Discord did not apply the delete, so nothing was removed.
 
-    Raised for a disconnected Gateway and a definitive rate-limit refusal
-    before any REST submission. A caller may release this attempt's own
-    echo reservation: no request was made, and an earlier or concurrent
-    operation's reservation is not affected.
+    Raised for a disconnected Gateway, where no request leaves, and for a
+    definitive rate-limit refusal, where the DELETE may already have
+    reached Discord and been refused without being applied. A caller may
+    release this attempt's own echo reservation: nothing landed, and an
+    earlier or concurrent operation's reservation is not affected.
     """
 
 
@@ -442,8 +443,9 @@ class DiscordSession:
 
         The delete keeps the target's native identity, so nothing is
         returned for core to persist as an outbound ref. A disconnected
-        Gateway or a definitive rate-limit refusal raises
-        :class:`DeleteNotSubmitted` before any REST submission, so the
+        Gateway raises :class:`DeleteNotSubmitted` before any request
+        leaves, and a definitive rate-limit refusal raises it with the
+        delete unapplied even when Discord received the request, so the
         caller can release its own echo reservation without touching an
         earlier one. Only Discord's Unknown Message response establishes an
         already-absent target; any other 404 refuses the delete without

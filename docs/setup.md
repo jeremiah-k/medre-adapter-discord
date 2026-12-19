@@ -107,12 +107,13 @@ unknown send acceptance, check the destination before replaying the message.
 
 Deletes the relay performs are remembered in a bounded cache of the 256
 most recent message IDs, so Discord's own echo of those deletes never
-enters the route as a foreign deletion. A delete Discord refuses before
-any submission, or refuses outright, releases the cache entry again;
-uncertain deletes keep it. The memory is not persisted: a foreign
-deletion arriving after eviction or a restart is admitted normally, and
-a foreign deletion of the same message that arrives while the relay's
-own delete request is still unanswered is suppressed as an echo.
+enters the route as a foreign deletion. A delete Discord did not apply
+— disconnected before submission, a rate-limit refusal, or an outright
+refusal — releases the cache entry again; uncertain deletes keep it.
+The memory is not persisted: a foreign deletion arriving after eviction
+or a restart is admitted normally, and a foreign deletion of the same
+message that arrives while the relay's own delete request is still
+unanswered is suppressed as an echo.
 
 An edit is identified by its edit instant and its exact replacement
 body, so redelivered identical edits collapse and distinct bodies
