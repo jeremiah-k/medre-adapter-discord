@@ -19,6 +19,31 @@ RATE_LIMIT_WAIT = 3
 REST_RETRY_DELAY = 1.0
 RETRYABLE_HTTP_STATUSES = frozenset((500, 502, 503, 504))
 
+# Discord's error code for an absent message target; other 404 codes identify
+# a different missing resource and never establish the message's state.
+UNKNOWN_MESSAGE_CODE = 10008
+
+
+class _RestLogSanitizer(logging.Filter):
+    """Rewrite SDK REST log records that carry Discord's response text.
+
+    Hikari logs its rate-limit warnings with the raw ``message`` field of
+    Discord's 429 body, so the record is rewritten to the operational fact
+    before propagation delivers it to diagnostics.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.msg.startswith("rate limited"):
+            record.msg = "Discord rate limited a REST request; the SDK backed off"
+            record.args = ()
+        return True
+
+
+def _install_rest_log_sanitizer() -> None:
+    rest_logger = logging.getLogger("hikari.rest")
+    if not any(isinstance(f, _RestLogSanitizer) for f in rest_logger.filters):
+        rest_logger.addFilter(_RestLogSanitizer())
+
 
 class DeleteRefused(AdapterPermanentError):
     """Discord answered a delete with a refusal, so nothing was removed."""
@@ -65,6 +90,7 @@ class DiscordSession:
         ) = None,
         on_delete: Callable[[str, str, str], None] | None = None,
     ) -> None:
+        _install_rest_log_sanitizer()
         self._channels = {
             parse_channel(channel) for channel in config.channel_allowlist
         }

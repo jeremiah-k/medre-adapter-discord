@@ -1137,11 +1137,13 @@ async def test_mutation_payloads_reach_rest_and_ingest_updates_deletes(gateway):
         assert settled.native_message_id is None
         bot.rest.delete_message.side_effect = None
 
-        # A vanished edit target refuses permanently.
+        # A vanished edit target refuses permanently, and the raw SDK
+        # refusal never reaches the traceback: the cause is dropped, like
+        # every sibling REST refusal.
         bot.rest.edit_message.side_effect = hikari.NotFoundError(
             "http://loopback", {}, b"gone"
         )
-        with pytest.raises(AdapterPermanentError, match="no longer exists"):
+        with pytest.raises(AdapterPermanentError, match="no longer exists") as error:
             await adapter.deliver(
                 RenderingResult(
                     "source",
@@ -1150,6 +1152,8 @@ async def test_mutation_payloads_reach_rest_and_ingest_updates_deletes(gateway):
                     {"text": "Replacement body", "edit": "51"},
                 )
             )
+        assert error.value.__suppress_context__
+        assert "gone" not in "".join(traceback.format_exception(error.value))
         bot.rest.edit_message.side_effect = None
 
         edit_calls = bot.rest.edit_message.await_count
