@@ -2304,6 +2304,42 @@ async def test_reaction_readd_after_removal_mints_a_new_event(gateway):
         await drain()
         assert ctx.admit_inbound.await_count == 3
         assert ctx.admit_inbound.await_args.args[0].event_id != first
+
+        # A static custom mention pairs with its removal too: the remove
+        # payload carries no leading bracket, so both forms normalize to one
+        # identity key and the re-add mints a new event.
+        def custom_add() -> SimpleNamespace:
+            return SimpleNamespace(
+                channel_id=11,
+                message_id=51,
+                user_id=73,
+                guild_id=42,
+                member=None,
+                emoji_name="shake",
+                emoji_id=999,
+                is_animated=False,
+                is_burst=False,
+            )
+
+        def custom_remove() -> SimpleNamespace:
+            return SimpleNamespace(
+                channel_id=11,
+                message_id=51,
+                user_id=73,
+                guild_id=42,
+                emoji_name="shake",
+                emoji_id=999,
+                is_burst=False,
+            )
+
+        await add_listener(custom_add())
+        await drain()
+        custom_first = ctx.admit_inbound.await_args.args[0].event_id
+        await remove_listener(custom_remove())
+        await add_listener(custom_add())
+        await drain()
+        assert ctx.admit_inbound.await_count == 5
+        assert ctx.admit_inbound.await_args.args[0].event_id != custom_first
     finally:
         await adapter.stop()
 

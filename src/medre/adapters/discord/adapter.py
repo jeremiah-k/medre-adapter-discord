@@ -591,10 +591,15 @@ class DiscordAdapter(AdapterContract):
 
     @staticmethod
     def _reaction_epoch_token(token: str) -> str:
-        # MESSAGE_REACTION_REMOVE omits the animated flag, so removal keys
-        # normalize the animation marker away and pair with any addition of
-        # the same emoji.
-        return token[2:] if token.startswith("<a:") else token
+        # MESSAGE_REACTION_REMOVE omits the mention's leading bracket and
+        # the animated flag, so removal keys normalize both custom mention
+        # forms to the removal shape and pair with any addition of the same
+        # emoji.
+        if token.startswith("<a:"):
+            return token[3:]
+        if token.startswith("<:"):
+            return token[1:]
+        return token
 
     def _on_reaction_removed(
         self, channel: str, message_id: str, user_id: str, token: str
