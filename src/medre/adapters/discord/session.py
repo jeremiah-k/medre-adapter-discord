@@ -392,7 +392,9 @@ class DiscordSession:
                 "Discord requested a retry delay",
                 retry_after_seconds=exc.retry_after,
             ) from None
-        except hikari.NotFoundError:
+        except hikari.NotFoundError as exc:
+            if exc.code != UNKNOWN_MESSAGE_CODE:
+                raise AdapterPermanentError("Discord rejected the reaction") from None
             raise AdapterPermanentError(
                 "Discord cannot react to a message that no longer exists"
             ) from None
@@ -430,7 +432,14 @@ class DiscordSession:
                             "Discord requested a retry delay",
                             retry_after_seconds=exc.retry_after,
                         ) from None
-                    except hikari.NotFoundError:
+                    except hikari.NotFoundError as exc:
+                        if exc.code != UNKNOWN_MESSAGE_CODE:
+                            # Only Unknown Message establishes the target's
+                            # absence; any other 404 is a refusal that says
+                            # nothing about the message.
+                            raise AdapterPermanentError(
+                                "Discord rejected the edit"
+                            ) from None
                         if retry:
                             # A retry runs only after a retryable first
                             # attempt, which may already have applied; the

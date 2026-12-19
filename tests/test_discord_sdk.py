@@ -1124,7 +1124,13 @@ async def test_reaction_payload_reaches_rest_and_ingests_reaction_adds(gateway):
 
         # A vanished target refuses permanently before any submission, and
         # the raised error — never the SDK fixture — carries no raw body.
-        vanished = hikari.NotFoundError("http://loopback", {}, b"gone-secret")
+        vanished = hikari.NotFoundError(
+            "http://loopback",
+            {},
+            b"gone-secret",
+            message="Unknown Message",
+            code=10008,
+        )
         bot.rest.add_reaction.side_effect = vanished
         with pytest.raises(AdapterPermanentError, match="no longer exists") as error:
             await adapter.deliver(result)
@@ -1318,7 +1324,11 @@ async def test_mutation_payloads_reach_rest_and_ingest_updates_deletes(gateway):
         # refusal never reaches the traceback: the cause is dropped, like
         # every sibling REST refusal.
         bot.rest.edit_message.side_effect = hikari.NotFoundError(
-            "http://loopback", {}, b"gone"
+            "http://loopback",
+            {},
+            b"gone",
+            message="Unknown Message",
+            code=10008,
         )
         with pytest.raises(AdapterPermanentError, match="no longer exists") as error:
             await adapter.deliver(
@@ -2078,6 +2088,54 @@ async def test_successful_delete_keeps_its_held_echo_suppressed(gateway):
         async with asyncio.timeout(1):
             await adapter._queue.join()
         assert ctx.admit_inbound.await_count == 0
+    finally:
+        await adapter.stop()
+
+
+async def test_non_message_404s_never_claim_a_missing_target(gateway):
+    """Only Discord code 10008 may diagnose an absent message.
+
+    Unknown Channel is the same NotFoundError class, but it does not
+    establish that the message is gone; both the reaction and the first
+    edit must answer a sanitized refusal instead of the missing-message
+    diagnosis.
+    """
+    import hikari
+
+    bot, _ = gateway
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(context())
+    try:
+        unknown_channel = hikari.NotFoundError(
+            "http://loopback",
+            {},
+            b'{"code": 10003, "message": "Unknown Channel"}',
+            message="Unknown Channel",
+            code=10003,
+        )
+        bot.rest.add_reaction.side_effect = unknown_channel
+        with pytest.raises(AdapterPermanentError, match="rejected the reaction"):
+            await adapter.deliver(
+                RenderingResult(
+                    "source",
+                    "discord_bridge",
+                    "11",
+                    {"reaction": "👍", "reaction_target": "18446744073709551615"},
+                )
+            )
+        bot.rest.add_reaction.side_effect = None
+
+        bot.rest.edit_message.side_effect = unknown_channel
+        with pytest.raises(AdapterPermanentError, match="rejected the edit"):
+            await adapter.deliver(
+                RenderingResult(
+                    "source",
+                    "discord_bridge",
+                    "11",
+                    {"text": "Replacement body", "edit": "18446744073709551615"},
+                )
+            )
+        bot.rest.edit_message.side_effect = None
     finally:
         await adapter.stop()
 
