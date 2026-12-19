@@ -156,7 +156,9 @@ def edit_event(
 
     The edited-at instant names the deterministic event identity, so
     Gateway redelivery of the same edit collapses onto one event while
-    distinct edits of one message stay distinct events. The edit mints no
+    distinct edits of one message stay distinct events. Two distinct-body
+    edits inside the same instant do still collapse onto one identity:
+    the known Q8.1 defect, deferred to a later train. The edit mints no
     native ref of its own: the (adapter, channel, message) triple must
     keep binding uniquely to the original message event, and nothing in
     the Gateway can address an edit instance natively.

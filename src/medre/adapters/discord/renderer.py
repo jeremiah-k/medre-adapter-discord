@@ -162,10 +162,10 @@ class DiscordRenderer:
 
         # A bound edit replaces the target message's body natively; a bound
         # delete removes it. Mutations render natively only when the event
-        # kind matches the relation and the destination target resolves —
-        # core's delivery gate has already suppressed unbound mutations
-        # through the bound_owned proof, so the prose branches below are the
-        # honest degradation for strategy fallback rendering.
+        # kind matches the relation and a bound_owned fact proves the
+        # destination target: require_fact makes the renderer refuse a bare
+        # ref itself instead of leaning on core's Phase 2.75 gate alone, so
+        # the prose branches below stay the honest degradation.
         native_edit: tuple[EventRelation, str] | None = None
         native_delete: tuple[EventRelation, str] | None = None
         if not is_fallback and ctx.target_channel:
@@ -173,7 +173,7 @@ class DiscordRenderer:
             deletes = [rel for rel in event.relations if rel.relation_type == "delete"]
             if len(edits) == 1 and event.event_kind == EventKind.MESSAGE_EDITED:
                 edit_target = destination_native_message_id(
-                    edits[0], target_adapter, ctx.target_channel
+                    edits[0], target_adapter, ctx.target_channel, require_fact=True
                 )
                 if edit_target is not None:
                     native_edit = (edits[0], edit_target)
@@ -183,7 +183,7 @@ class DiscordRenderer:
                 and event.event_kind == EventKind.MESSAGE_DELETED
             ):
                 delete_target = destination_native_message_id(
-                    deletes[0], target_adapter, ctx.target_channel
+                    deletes[0], target_adapter, ctx.target_channel, require_fact=True
                 )
                 if delete_target is not None:
                     native_delete = (deletes[0], delete_target)

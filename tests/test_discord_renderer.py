@@ -328,8 +328,16 @@ def mutation(
     )
 
 
-async def test_bound_edit_renders_the_native_payload(renderer):
-    event = mutation("edit", ref=NativeRef(TARGET, CHANNEL, "111"))
+async def test_bound_owned_edit_renders_the_native_payload(renderer):
+    event = mutation(
+        "edit",
+        fact=RelationTargetFact(
+            status="bound_owned",
+            adapter=TARGET,
+            native_channel_id=CHANNEL,
+            native_message_id="111",
+        ),
+    )
     result = await render(renderer, event, target_channel=CHANNEL)
     assert result.payload["text"] == "[MA] River: Hello from Matrix"
     assert result.payload["edit"] == "111"
@@ -372,11 +380,17 @@ async def test_an_edit_suppresses_the_native_reply_and_keeps_its_context(rendere
     # One mutation is the payload's native operation; the reply keeps its
     # readable context in the edited body instead of a second operation the
     # delivery gate refuses.
+    edit_fact = RelationTargetFact(
+        status="bound_owned",
+        adapter=TARGET,
+        native_channel_id=CHANNEL,
+        native_message_id="111",
+    )
     event = replace_event(
-        mutation("edit", ref=NativeRef(TARGET, CHANNEL, "111")),
+        mutation("edit", fact=edit_fact),
         relations=(
             reply(ref=NativeRef(TARGET, CHANNEL, "222")).relations[0],
-            mutation("edit", ref=NativeRef(TARGET, CHANNEL, "111")).relations[0],
+            mutation("edit", fact=edit_fact).relations[0],
         ),
     )
     result = await render(renderer, event, target_channel=CHANNEL)
@@ -386,8 +400,17 @@ async def test_an_edit_suppresses_the_native_reply_and_keeps_its_context(rendere
     assert result.fallback_applied == "relation_reply"
 
 
-async def test_bound_delete_renders_the_native_payload(renderer):
-    event = mutation("delete", text=None, ref=NativeRef(TARGET, CHANNEL, "111"))
+async def test_bound_owned_delete_renders_the_native_payload(renderer):
+    event = mutation(
+        "delete",
+        text=None,
+        fact=RelationTargetFact(
+            status="bound_owned",
+            adapter=TARGET,
+            native_channel_id=CHANNEL,
+            native_message_id="111",
+        ),
+    )
     result = await render(renderer, event, target_channel=CHANNEL)
     assert result.payload == {"delete": "111"}
     assert result.fallback_applied is None
@@ -405,6 +428,21 @@ async def test_unbound_mutations_keep_readable_prose(renderer, kind):
         mutation(kind, text=None if kind == "delete" else None),
         target_channel=CHANNEL,
     )
+    assert set(result.payload) == {"text"}
+    assert f"[{kind} of: Earlier topic]" in result.payload["text"]
+    assert result.fallback_applied == f"relation_{kind}"
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["edit", "delete"],
+)
+async def test_raw_ref_mutations_keep_readable_prose(renderer, kind):
+    # Q13: a bare exact-scope ref without a bound_owned fact never renders
+    # a native mutation — the renderer refuses it itself instead of leaning
+    # on core's Phase 2.75 gate alone.
+    event = mutation(kind, text=None, ref=NativeRef(TARGET, CHANNEL, "111"))
+    result = await render(renderer, event, target_channel=CHANNEL)
     assert set(result.payload) == {"text"}
     assert f"[{kind} of: Earlier topic]" in result.payload["text"]
     assert result.fallback_applied == f"relation_{kind}"

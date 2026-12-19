@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -924,6 +924,13 @@ async def test_reaction_payload_reaches_rest_and_ingests_reaction_adds(gateway):
             await adapter.deliver(result)
         assert "secret" not in str(vanished)
 
+        # A 403 is terminal too: the wire refused the reaction outright.
+        refused = hikari.ForbiddenError("http://loopback", {}, b"forbidden")
+        bot.rest.add_reaction.side_effect = refused
+        with pytest.raises(AdapterPermanentError, match="rejected the reaction"):
+            await adapter.deliver(result)
+        assert "secret" not in str(refused)
+
         bot.rest.add_reaction.side_effect = None
         listen = bot.listeners[hikari.GuildReactionAddEvent]
         await listen(
@@ -1117,7 +1124,10 @@ async def test_mutation_payloads_reach_rest_and_ingest_updates_deletes(gateway):
         assert bot.rest.edit_message.await_count == edit_calls
         assert bot.rest.delete_message.await_count == delete_calls
 
-        # Inbound content edits map to canonical edited events.
+        # Inbound content edits map to canonical edited events. The edit
+        # instant must postdate the adapter start: core's shared gate drops
+        # events predating startup as backlog.
+        edited_at = (datetime.now(UTC) + timedelta(minutes=5)).replace(microsecond=0)
         update = SimpleNamespace(
             channel_id=11,
             message_id=51,
@@ -1128,7 +1138,7 @@ async def test_mutation_payloads_reach_rest_and_ingest_updates_deletes(gateway):
             author=SimpleNamespace(id=73, display_name="Example sender"),
             message=SimpleNamespace(
                 timestamp=datetime.now(UTC),
-                edited_timestamp=datetime(2026, 12, 19, 12, 0, tzinfo=UTC),
+                edited_timestamp=edited_at,
                 member=None,
                 author=SimpleNamespace(id=73, display_name="Example sender"),
                 content="Edited body",
@@ -1140,7 +1150,7 @@ async def test_mutation_payloads_reach_rest_and_ingest_updates_deletes(gateway):
         event = ctx.admit_inbound.await_args.args[0]
         assert event.event_kind == "message.edited"
         assert event.event_id == (
-            "discord:discord_bridge:11:51:edit:2026-12-19T12:00:00+00:00"
+            f"discord:discord_bridge:11:51:edit:{edited_at.isoformat()}"
         )
         assert event.payload == {"text": "Edited body"}
         assert event.relations[0].relation_type == "edit"
