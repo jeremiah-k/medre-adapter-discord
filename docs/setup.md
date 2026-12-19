@@ -124,8 +124,10 @@ synchronized clock and no overlapping consumers or raw update replay.
 Stored history stays untouched and keeps its stored IDs; a fresh decode
 of a pre-upgrade Gateway update can admit one more entry per distinct
 new ID, and repeats dedupe. An A→B→A sequence inside one edit instant
-still collapses onto the last body: Discord provides no transition
-identity that could separate the edits.
+is intrinsically ambiguous: the first and the final A share one
+identity, so the final A is dropped as a duplicate and B remains the
+last admitted replacement even though Discord shows A — Discord
+provides no transition identity that could separate the edits.
 
 ## Optional: a worked Matrix example
 
