@@ -770,6 +770,60 @@ async def test_cancelled_gate_wait_keeps_an_edit_retryable(gateway):
         await adapter.stop()
 
 
+async def test_edit_gate_waiter_rejudges_availability_after_stop(gateway):
+    """A gate waiter that resumes after stop refuses instead of dereferencing.
+
+    Core's shutdown drain abandons in-flight deliveries at its deadline
+    instead of joining them, so an edit waiting for its target gate can
+    resume after stop() cleared the session. It must refuse as transient
+    unavailability, not submit through nothing.
+    """
+    from medre.core.contracts import AdapterSendError
+
+    bot, _ = gateway
+    ctx = context()
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(ctx)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def stalled(*args, **kwargs):
+        entered.set()
+        await release.wait()
+
+    bot.rest.edit_message.side_effect = stalled
+
+    def edit_for(text):
+        return RenderingResult(
+            "source",
+            "discord_bridge",
+            "11",
+            {"text": text, "edit": "18446744073709551615"},
+        )
+
+    holding = asyncio.create_task(adapter.deliver(edit_for("A")))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        waiting = asyncio.create_task(adapter.deliver(edit_for("B")))
+        async with asyncio.timeout(1):
+            while True:
+                gate = adapter._edit_gates.get((11, "18446744073709551615"))
+                if gate is not None and gate.waiters == 1:
+                    break
+                await asyncio.sleep(0)
+        await adapter.stop(1)
+        release.set()
+        await asyncio.wait_for(holding, 1)
+        with pytest.raises(AdapterSendError, match="unavailable"):
+            await waiting
+        # The abandoned holder still finished its already-running call; the
+        # waiter never reached the REST call again.
+        assert bot.rest.edit_message.await_count == 1
+    finally:
+        release.set()
+        await asyncio.gather(holding, waiting, return_exceptions=True)
+
+
 async def test_cancelled_native_send_checkpoints_uncertainty(gateway):
     from medre.core.contracts.delivery import DeferredHandoffFailed
     from medre.core.events.delivery import DeliveryAttemptProvenance

@@ -691,10 +691,19 @@ class DiscordAdapter(AdapterContract):
                     # cancellation after acquiring it can interrupt a
                     # submission; a task cancelled while waiting has not
                     # called into the session and stays retryable.
+                    #
+                    # Core drains in-flight deliveries before stopping
+                    # adapters, but a shutdown drain that runs out its
+                    # deadline abandons them instead of joining them, so
+                    # this call can resume after stop() cleared the session.
+                    # Availability is judged again once the target is held,
+                    # and the session is bound locally so the REST call uses
+                    # exactly the availability this call observed.
+                    session = self._session
+                    if session is None or not self._accepting:
+                        raise AdapterSendError("Discord session is unavailable")
                     submitted = True
-                    await self._session.edit_message(
-                        channel, operation.target, text or ""
-                    )
+                    await session.edit_message(channel, operation.target, text or "")
                 native_id = None
             elif operation.kind == "delete":
                 # A delete the relay performs itself echoes back as a
