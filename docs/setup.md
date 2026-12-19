@@ -116,9 +116,12 @@ enters the route as a foreign deletion. A delete Discord did not apply
 — disconnected before submission, a rate-limit refusal, or an outright
 refusal — releases the cache entry again; uncertain deletes keep it.
 The memory is not persisted: a foreign deletion arriving after eviction
-or a restart is admitted normally, and a foreign deletion of the same
-message that arrives while the relay's own delete request is still
-unanswered is suppressed as an echo.
+or a restart is admitted normally. A foreign deletion that arrives while
+the relay's own delete request is still unanswered is held, not dropped:
+a delete Discord performs keeps it suppressed as the relay's echo, while
+claims that settle without the delete applying — Discord answering
+Unknown Message, for instance — admit the held notice once as the
+foreign deletion it reports.
 
 An edit is identified by its edit instant and its exact replacement
 body, so redelivered identical edits collapse and distinct bodies
