@@ -367,7 +367,13 @@ class DiscordRenderer:
         prose_room = len(rendered_prefix) + (
             (len(relation_prose) + 1) if relation_prose else 0
         )
-        if has_body and (len(text) <= prose_room or not text[prose_room:].strip()):
+        # A native edit must carry its replacement fragment even when the
+        # composed text is empty: an empty payload would only meet the
+        # delivery gate's permanent refusal there, so the render refuses
+        # first and the event keeps its prose degradation instead.
+        if (has_body or native_edit is not None) and (
+            len(text) <= prose_room or not text[prose_room:].strip()
+        ):
             raise ValueError("Discord text budget leaves no room for the message body")
 
         content: dict[str, object] = {}

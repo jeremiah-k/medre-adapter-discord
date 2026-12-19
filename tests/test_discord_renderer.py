@@ -677,6 +677,22 @@ async def test_bodyless_edit_carrying_only_reply_prose_is_refused(renderer):
         await render(renderer, event, target_channel=CHANNEL)
 
 
+async def test_bodyless_native_edit_without_prose_is_refused(renderer):
+    # A bound_owned edit whose event carries no replacement body and no
+    # other relation composes an empty text; the delivery gate would
+    # permanently refuse that payload, so the renderer refuses here and
+    # the event keeps its prose degradation instead.
+    edit_fact = RelationTargetFact(
+        status="bound_owned",
+        adapter=TARGET,
+        native_channel_id=CHANNEL,
+        native_message_id="111",
+    )
+    event = mutation("edit", text=None, fact=edit_fact)
+    with pytest.raises(ValueError, match="no room for the message body"):
+        await render(renderer, event, target_channel=CHANNEL)
+
+
 async def test_bound_owned_delete_renders_the_native_payload(renderer):
     event = mutation(
         "delete",
