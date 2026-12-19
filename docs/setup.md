@@ -95,9 +95,11 @@ from a second Discord channel where the bot can read and confirm it stays
 there.
 
 Human members' text messages, content edits, and reaction additions in the
-allowed channels feed the relay. The bot ignores bot and webhook accounts:
-their messages, edits, reactions, and typing never enter the route. Direct
-messages, threads and forum posts are outside the route's scope.
+allowed channels feed the relay, and so does the deletion of a single message
+by a member or a moderator; a moderator's bulk delete never reaches the
+route. The bot ignores bot and webhook accounts: their messages, edits,
+reactions, and typing never enter the route. Direct messages, threads and
+forum posts are outside the route's scope.
 
 Gateway resume can redeliver a message. MEDRE deduplicates it by native
 channel and message ID.

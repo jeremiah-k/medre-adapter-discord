@@ -53,8 +53,9 @@ reacting in allowed channels feed the relay's canonical reactions. Edits
 and deletes are stricter: they deliver natively only against one of the
 relay's own earlier messages in the destination channel, proven by a
 `bound_owned` binding fact that the renderer re-checks itself before the
-adapter touches anything — and native edits, deletions, and reaction
-additions in allowed channels feed the relay's canonical events.
+adapter touches anything — and native edits, deletions, and reaction additions in allowed channels feed the
+relay's canonical events. Deletions reach the relay one message at a time: a
+moderator's bulk delete never becomes a canonical event.
 Attachments remain outside this release.
 
 A message relayed from a Matrix room can appear as `[MA] River: See you at six`. Add an
