@@ -422,7 +422,7 @@ class DiscordAdapter(AdapterContract):
             gate.lock.release()
             self._prune_edit_gate(key, gate)
 
-    def _prune_edit_gate(self, key: tuple[str, str], gate: _EditGate) -> None:
+    def _prune_edit_gate(self, key: tuple[int, str], gate: _EditGate) -> None:
         if (
             gate.waiters == 0
             and not gate.lock.locked()
@@ -662,19 +662,25 @@ class DiscordAdapter(AdapterContract):
                 # A delete the relay performed itself echoes back as a
                 # Gateway event without an author; remember the target before
                 # the call, because the echo can arrive before the HTTP
-                # response does. Only a definite non-submission or refusal
-                # releases the reservation, and only when this attempt
-                # placed it: an earlier mark for the same target stays, so
-                # a concurrent or past operation's echo suppression is
-                # never cleared from under it.
+                # response does. The reservation releases whenever this
+                # attempt proves it placed nothing that landed: a definite
+                # non-submission or refusal, or an Unknown Message answer
+                # saying another actor performed the delete. An earlier mark
+                # for the same target stays, so a concurrent or past
+                # operation's echo suppression is never cleared from under
+                # it.
                 reserved_by_this_attempt = operation.target not in self._relay_deleted
                 self._remember_relay_delete(operation.target)
                 try:
-                    await self._session.delete_message(channel, operation.target)
+                    performed = await self._session.delete_message(
+                        channel, operation.target
+                    )
                 except (DeleteNotSubmitted, DeleteRefused):
                     if reserved_by_this_attempt:
                         self._forget_relay_delete(operation.target)
                     raise
+                if not performed and reserved_by_this_attempt:
+                    self._forget_relay_delete(operation.target)
                 native_id = None
             else:
                 # A reaction attaches to the target in place and mints no

@@ -401,23 +401,27 @@ class DiscordSession:
                 "Discord edit acceptance is unknown; inspect the channel before replay"
             ) from None
 
-    async def delete_message(self, channel: int, message_id: str) -> None:
-        """Remove a message; an already-deleted target holds the end state.
+    async def delete_message(self, channel: int, message_id: str) -> bool:
+        """Remove a message; report whether Discord performed the delete.
 
         The delete keeps the target's native identity, so nothing is
         returned for core to persist as an outbound ref. A disconnected
         Gateway or a definitive rate-limit refusal raises
         :class:`DeleteNotSubmitted` before any REST submission, so the
         caller can release its own echo reservation without touching an
-        earlier one.
+        earlier one. Only Discord's Unknown Message response establishes an
+        already-absent target; any other 404 refuses the delete without
+        establishing where the message went.
         """
         if not self._ready or not self.connected:
             raise DeleteNotSubmitted("Discord Gateway is disconnected")
         try:
             async with asyncio.timeout(SEND_TIMEOUT):
                 await self.bot.rest.delete_message(channel, int(message_id))
-        except hikari.NotFoundError:
-            pass
+        except hikari.NotFoundError as exc:
+            if exc.code != UNKNOWN_MESSAGE_CODE:
+                raise DeleteRefused("Discord rejected the delete") from None
+            return False
         except hikari.RateLimitTooLongError as exc:
             raise DeleteNotSubmitted(
                 "Discord requested a retry delay before the delete",
@@ -429,6 +433,7 @@ class DiscordSession:
             raise AdapterPermanentError(
                 "Discord delete acceptance is unknown; inspect the channel before replay"
             ) from None
+        return True
 
     async def send(
         self, channel: int, text: str, nonce: str, *, reply: str | None = None

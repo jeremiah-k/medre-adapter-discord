@@ -1122,9 +1122,14 @@ async def test_mutation_payloads_reach_rest_and_ingest_updates_deletes(gateway):
         assert deleted.native_message_id is None
         bot.rest.delete_message.assert_awaited_once_with(11, 18446744073709551615)
 
-        # An already-deleted message already holds the desired end state.
+        # An already-deleted message already holds the desired end state:
+        # Discord's Unknown Message code establishes the absent target.
         bot.rest.delete_message.side_effect = hikari.NotFoundError(
-            "http://loopback", {}, b"gone"
+            "http://loopback",
+            {},
+            b'{"code": 10008, "message": "Unknown Message"}',
+            message="Unknown Message",
+            code=10008,
         )
         settled = await adapter.deliver(
             RenderingResult("source", "discord_bridge", "11", {"delete": "51"})
@@ -1505,19 +1510,103 @@ async def test_delete_reservation_releases_only_for_own_definite_failures(gatewa
         await drain()
         assert ctx.admit_inbound.await_count == retained
 
-        # An already-absent target keeps the mark: 404 holds the desired
-        # end state, so its echo stays suppressed.
-        bot.rest.delete_message.side_effect = hikari.NotFoundError(
-            "http://loopback", {}, b"gone"
+        # An already-absent target that this attempt marked admits the other
+        # actor's delete: Unknown Message proves the relay did not perform
+        # it, so the mark releases and the Gateway echo becomes a canonical
+        # deleted event.
+        unknown_message = hikari.NotFoundError(
+            "http://loopback",
+            {},
+            b'{"code": 10008, "message": "Unknown Message"}',
+            message="Unknown Message",
+            code=10008,
         )
+        bot.rest.delete_message.side_effect = unknown_message
         await adapter.deliver(
             RenderingResult("source", "discord_bridge", "11", {"delete": "59"})
         )
         bot.rest.delete_message.side_effect = None
-        retained = ctx.admit_inbound.await_count
         await listen(SimpleNamespace(channel_id=11, message_id=59, guild_id=42))
         await drain()
+        assert ctx.admit_inbound.await_args.args[0].event_id == (
+            "discord:discord_bridge:11:59:delete"
+        )
+
+        # An Unknown Message answer under an earlier mark keeps that mark:
+        # the earlier attempt's own echo still needs suppression.
+        await adapter.deliver(
+            RenderingResult("source", "discord_bridge", "11", {"delete": "61"})
+        )
+        bot.rest.delete_message.side_effect = unknown_message
+        await adapter.deliver(
+            RenderingResult("source", "discord_bridge", "11", {"delete": "61"})
+        )
+        bot.rest.delete_message.side_effect = None
+        retained = ctx.admit_inbound.await_count
+        await listen(SimpleNamespace(channel_id=11, message_id=61, guild_id=42))
+        await drain()
         assert ctx.admit_inbound.await_count == retained
+
+        # A 404 that is not Unknown Message — Unknown Channel, code 10003 —
+        # refuses the delete without claiming an absent target, and the
+        # release admits whatever echo follows.
+        bot.rest.delete_message.side_effect = hikari.NotFoundError(
+            "http://loopback",
+            {},
+            b'{"code": 10003, "message": "Unknown Channel"}',
+            message="Unknown Channel",
+            code=10003,
+        )
+        with pytest.raises(DeleteRefused, match="rejected the delete"):
+            await adapter.deliver(
+                RenderingResult("source", "discord_bridge", "11", {"delete": "62"})
+            )
+        bot.rest.delete_message.side_effect = None
+        await listen(SimpleNamespace(channel_id=11, message_id=62, guild_id=42))
+        await drain()
+        assert ctx.admit_inbound.await_args.args[0].event_id == (
+            "discord:discord_bridge:11:62:delete"
+        )
+    finally:
+        await adapter.stop()
+
+
+async def test_hikari_rest_rate_limit_records_reach_diagnostics_sanitized(
+    gateway, caplog
+):
+    import logging
+
+    from medre.adapters.discord.session import _RestLogSanitizer
+
+    bot, _ = gateway
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(context())
+    try:
+        rest_logger = logging.getLogger("hikari.rest")
+        assert any(isinstance(f, _RestLogSanitizer) for f in rest_logger.filters)
+        with caplog.at_level(logging.WARNING, logger="hikari.rest"):
+            rest_logger.warning(
+                "rate limited on a %s sub bucket on bucket %s (reason: '%s'). "
+                "You should consider lowering the number of requests you make to "
+                "'%s'. Backing off and retrying request...",
+                "route",
+                "bucket-hash",
+                "example-secret",
+                "/channels/11/messages/51",
+            )
+            rest_logger.warning(
+                "Connection error (%s), backing off for %.2fs and retrying. "
+                "Retries remaining: %s",
+                "ClientConnectionError",
+                1.0,
+                2,
+            )
+        text = caplog.text
+        # The rate-limit record's raw response text is rewritten to the
+        # operational fact; unrelated REST records keep their shape.
+        assert "example-secret" not in text
+        assert "rate limited a REST request" in text
+        assert "ClientConnectionError" in text
     finally:
         await adapter.stop()
 
