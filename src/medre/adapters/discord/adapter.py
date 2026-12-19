@@ -151,6 +151,9 @@ _EMOJI_MODIFIER_CODEPOINTS = frozenset(
     [*range(0x1F3FB, 0x1F400), *range(0x1F9B0, 0x1F9B4)]
 )
 _KEYCAP_BASE = "0123456789#*"
+# A flag emoji is a pair of regional indicators: each indicator is one
+# symbol code point, and the pair travels as one Discord reaction.
+_REGIONAL_INDICATORS = frozenset(chr(cp) for cp in range(0x1F1E6, 0x1F200))
 
 
 def is_discord_emoji_token(key: object) -> bool:
@@ -158,8 +161,9 @@ def is_discord_emoji_token(key: object) -> bool:
 
     Discord attaches Unicode emoji (symbol code points, optionally joined by
     VS16, completed as keycap sequences, completed as the fully-qualified
-    form of the arrow, interrobang, and information marks, or ZWJ-joined
-    into one multi-codepoint emoji) and custom ``<:name:id>`` tokens;
+    form of the arrow, interrobang, and information marks, ZWJ-joined
+    into one multi-codepoint emoji, or one regional-indicator pair
+    forming a flag) and custom ``<:name:id>`` tokens;
     whitespace, control, or surrogate bytes, non-symbol script text such as
     ``你好``, bare text symbols like the math arrow, bare ASCII reaction
     codes like ``+1``, and a second symbol standing beside an unjoined
@@ -175,6 +179,8 @@ def is_discord_emoji_token(key: object) -> bool:
     # Whether the last base ended with a ZWJ, so the next base continues
     # the same emoji instead of starting a second one.
     joined = False
+    # Whether one regional indicator has opened an uncompleted pair.
+    flag_open = False
     index = 0
     while index < len(key):
         char = key[index]
@@ -193,6 +199,19 @@ def is_discord_emoji_token(key: object) -> bool:
                 return False
             has_symbol, joined = True, False
             index += 2
+            continue
+        if char in _REGIONAL_INDICATORS:
+            # A flag is exactly two regional indicators: the first opens
+            # the pair, the second completes it, and a third indicator
+            # starts a second emoji instead of joining the pair.
+            if flag_open:
+                flag_open = False
+            elif has_symbol:
+                return False
+            else:
+                flag_open = True
+            has_symbol, joined = True, False
+            index += 1
             continue
         if char.isspace() or unicodedata.category(char) in {"Cc", "Cs", "Zl", "Zp"}:
             return False
@@ -215,7 +234,7 @@ def is_discord_emoji_token(key: object) -> bool:
         else:
             return False
         index += 1
-    return has_symbol and not joined
+    return has_symbol and not joined and not flag_open
 
 
 def validate_destination(target_channel: object, allowlist: tuple[str, ...]) -> None:

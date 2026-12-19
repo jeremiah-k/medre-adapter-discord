@@ -539,6 +539,20 @@ async def test_fake_delivers_the_native_reaction_payload_and_pins_the_flip():
             )
         )
         assert hair.native_message_id is None
+        # One regional-indicator pair is one flag emoji and delivers as
+        # one reaction; a third indicator would be a second emoji.
+        flag = await fake.deliver(
+            RenderingResult(
+                "source",
+                "discord_bridge",
+                SAMPLE_CHANNEL,
+                {
+                    "reaction": "\U0001f1fa\U0001f1f8",
+                    "reaction_target": "18446744073709551615",
+                },
+            )
+        )
+        assert flag.native_message_id is None
         # Bases outside the symbol categories are emoji only in their
         # fully-qualified VS16 form; the bare text symbols stay invalid.
         for key in ("\u2194\ufe0f", "\u203c\ufe0f", "\u2049\ufe0f", "\u2139\ufe0f"):

@@ -286,6 +286,9 @@ async def test_unrenderable_reaction_key_keeps_readable_prose(renderer):
         "👍👍",  # two symbols standing side by side are two emoji
         "👍🏻👍",  # a modifier ends its sequence; the next base is a second
         "👍\u200d",  # a ZWJ with no joined base is an incomplete sequence
+        "\U0001f1fa",  # one regional indicator is an incomplete flag pair
+        "\U0001f1fa\U0001f1f8\U0001f1f4\U0001f1f7",  # two flags are two emoji
+        "\U0001f1fa\U0001f1f8\U0001f44d",  # a flag and a symbol are two emoji
     ],
 )
 async def test_multi_emoji_keys_keep_readable_prose(renderer, key):
@@ -309,6 +312,7 @@ async def test_multi_emoji_keys_keep_readable_prose(renderer, key):
         "👍\ufe0f",  # VS16-completed symbol
         "👍\U0001f3fb",  # skin-tone modifier completes the same sequence
         "👨\u200d👩\u200d👧",  # one ZWJ-joined family emoji
+        "\U0001f1fa\U0001f1f8",  # one regional-indicator pair forms a flag
     ],
 )
 async def test_single_sequence_keys_render_natively(renderer, key):
