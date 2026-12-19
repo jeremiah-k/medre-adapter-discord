@@ -54,6 +54,8 @@ class FakeDiscordAdapter(AdapterContract):
         """Mirror the real adapter's typing lifecycle guards."""
         if self.ctx is None or update.target.adapter_id != self.adapter_id:
             raise AdapterSendError("the Discord fake is unavailable")
+        if update.target.channel_id not in self.channel_allowlist:
+            raise AdapterPermanentError("Unconfigured Discord typing channel")
         if not update.typing:
             # Discord has no stop-typing endpoint; the real adapter
             # satisfies a clear before any native call, so the fake

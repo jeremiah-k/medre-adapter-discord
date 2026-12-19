@@ -297,6 +297,12 @@ async def test_fake_send_typing_mirrors_real_lifecycle_guards():
             await fake.send_typing(
                 TypingUpdate(TypingTarget("other_bridge", SAMPLE_CHANNEL), 10)
             )
+        # A pulse in a channel outside the allowlist refuses like the real
+        # adapter's typing gate.
+        with pytest.raises(AdapterPermanentError, match="typing channel"):
+            await fake.send_typing(
+                TypingUpdate(TypingTarget("discord_bridge", "999"), 10)
+            )
     finally:
         await fake.stop()
 
@@ -309,6 +315,12 @@ async def test_fake_send_typing_ignores_clears_like_the_real_adapter():
     fake = FakeDiscordAdapter("discord_bridge")
     await fake.start(context())
     try:
+        # A clear in a channel outside the allowlist refuses before the
+        # clear branch, like the real adapter.
+        with pytest.raises(AdapterPermanentError, match="typing channel"):
+            await fake.send_typing(
+                TypingUpdate(TypingTarget("discord_bridge", "999"), 0)
+            )
         clear = TypingUpdate(TypingTarget("discord_bridge", SAMPLE_CHANNEL), 0)
         await fake.send_typing(clear)
         assert fake.last_typing is None
