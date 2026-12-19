@@ -10,7 +10,9 @@ from medre.core.contracts import (
     AdapterInfo,
     AdapterPermanentError,
     AdapterRole,
+    AdapterSendError,
 )
+from medre.core.contracts.typing import TypingUpdate
 from medre.core.events.canonical import CanonicalEvent
 from medre.core.events.kinds import EventKind
 from medre.core.rendering.renderer import RenderingResult
@@ -43,6 +45,13 @@ class FakeDiscordAdapter(AdapterContract):
         self.adapter_id = adapter_id
         self._capabilities = CAPABILITIES
         self.ctx: AdapterContext | None = None
+        self.last_typing: TypingUpdate | None = None
+
+    async def send_typing(self, update: TypingUpdate) -> None:
+        """Mirror the real adapter's typing lifecycle guards."""
+        if self.ctx is None or update.target.adapter_id != self.adapter_id:
+            raise AdapterSendError("the Discord fake is unavailable")
+        self.last_typing = update
 
     async def start(self, ctx: AdapterContext) -> None:
         self.ctx = ctx

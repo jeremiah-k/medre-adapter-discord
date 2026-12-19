@@ -41,6 +41,7 @@ async def test_shared_declaration_flips_replies_native_for_both_adapters():
     assert CAPABILITIES.reactions == "unsupported"
     assert CAPABILITIES.edits == "unsupported"
     assert CAPABILITIES.deletes == "unsupported"
+    assert CAPABILITIES.typing is True
     real = DiscordAdapter(DiscordConfig("discord_bridge", (SAMPLE_CHANNEL,)))
     fake = FakeDiscordAdapter("discord_bridge")
     assert (await real.health_check()).capabilities is CAPABILITIES
@@ -171,3 +172,26 @@ async def test_a_new_fake_instance_continues_its_adapter_id_namespace():
     }
     assert handoff.native_message_id.isdigit()
     assert int(handoff.native_message_id) > 0
+
+
+async def test_fake_send_typing_mirrors_real_lifecycle_guards():
+    from medre.core.contracts import AdapterSendError
+    from medre.core.contracts.typing import TypingTarget, TypingUpdate
+
+    fake = FakeDiscordAdapter("discord_bridge")
+    with pytest.raises(AdapterSendError, match="unavailable"):
+        await fake.send_typing(
+            TypingUpdate(TypingTarget("discord_bridge", SAMPLE_CHANNEL), 10)
+        )
+    await fake.start(context())
+    try:
+        update = TypingUpdate(TypingTarget("discord_bridge", SAMPLE_CHANNEL), 10)
+        await fake.send_typing(update)
+        assert fake.last_typing is update
+        assert fake.last_typing.typing is True
+        with pytest.raises(AdapterSendError, match="unavailable"):
+            await fake.send_typing(
+                TypingUpdate(TypingTarget("other_bridge", SAMPLE_CHANNEL), 10)
+            )
+    finally:
+        await fake.stop()

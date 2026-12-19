@@ -34,6 +34,7 @@ def gateway(monkeypatch):
                 create_message=AsyncMock(
                     return_value=SimpleNamespace(id=1234, channel_id=11)
                 ),
+                trigger_typing=AsyncMock(),
             )
             self.start_error = None
 
@@ -737,4 +738,146 @@ async def test_cancelled_native_send_checkpoints_uncertainty(gateway):
     finally:
         sending.cancel()
         await asyncio.gather(sending, return_exceptions=True)
+        await adapter.stop()
+
+
+async def test_typing_rest_pulse_and_guild_typing_ingest(gateway):
+    import hikari
+    from medre.core.contracts import AdapterSendError
+    from medre.core.contracts.typing import TypingActivity, TypingTarget, TypingUpdate
+
+    bot, _ = gateway
+    ctx = context()
+    ctx.publish_typing = AsyncMock(return_value=True)
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    # A stopped or foreign session is a transient unavailability, aligned
+    # with the other adapters' typing port.
+    with pytest.raises(AdapterSendError, match="unavailable"):
+        await adapter.send_typing(TypingUpdate(TypingTarget("other", "11"), 10))
+    await adapter.start(ctx)
+    try:
+        await adapter.send_typing(
+            TypingUpdate(TypingTarget("discord_bridge", "11"), 10)
+        )
+        bot.rest.trigger_typing.assert_awaited_once_with(11)
+
+        # A zero timeout clears the relay's own indicator; Discord has no
+        # stop-typing endpoint, so no native call is made.
+        bot.rest.trigger_typing.reset_mock()
+        await adapter.send_typing(TypingUpdate(TypingTarget("discord_bridge", "11"), 0))
+        bot.rest.trigger_typing.assert_not_called()
+
+        with pytest.raises(AdapterSendError, match="unavailable"):
+            await adapter.send_typing(TypingUpdate(TypingTarget("other", "11"), 10))
+        with pytest.raises(AdapterPermanentError, match="typing channel"):
+            await adapter.send_typing(
+                TypingUpdate(TypingTarget("discord_bridge", "999"), 10)
+            )
+
+        # The typing pulse maps errors like every sibling REST method.
+        from hikari.internal import routes as hikari_routes
+
+        bot.rest.trigger_typing.reset_mock()
+        route = hikari_routes.Route("POST", "/channels/{channel}/typing")
+        rate_limited = hikari.RateLimitTooLongError(
+            route=hikari_routes.CompiledRoute("0", route, "/channels/11/typing"),
+            is_global=False,
+            retry_after=30.0,
+            max_retry_after=30.0,
+            reset_at=0.0,
+            limit=1,
+            period=1.0,
+        )
+        bot.rest.trigger_typing.side_effect = rate_limited
+        with pytest.raises(AdapterSendError) as error:
+            await adapter.send_typing(
+                TypingUpdate(TypingTarget("discord_bridge", "11"), 10)
+            )
+        assert error.value.retry_after_seconds == 30
+        bot.rest.trigger_typing.side_effect = hikari.NotFoundError(
+            "http://loopback", {}, b"gone"
+        )
+        with pytest.raises(AdapterPermanentError, match="no longer exists"):
+            await adapter.send_typing(
+                TypingUpdate(TypingTarget("discord_bridge", "11"), 10)
+            )
+        bot.rest.trigger_typing.side_effect = TimeoutError("example-secret")
+        with pytest.raises(AdapterPermanentError, match="typing acceptance is unknown"):
+            await adapter.send_typing(
+                TypingUpdate(TypingTarget("discord_bridge", "11"), 10)
+            )
+        bot.rest.trigger_typing.side_effect = None
+
+        listen = bot.listeners[hikari.GuildTypingEvent]
+        await listen(
+            SimpleNamespace(
+                channel_id=11,
+                user_id=73,
+                guild_id=42,
+                member=SimpleNamespace(id=73, is_bot=False),
+            )
+        )
+        ctx.publish_typing.assert_awaited_once()
+        activity = ctx.publish_typing.await_args.args[0]
+        assert isinstance(activity, TypingActivity)
+        assert activity.channel_id == "11"
+        assert activity.sender_id == "73"
+        assert activity.typing is True
+        assert 0 < activity.duration_seconds <= 10.0
+
+        # The relay bot's own composing state and other bots' pulses are
+        # never re-published.
+        await listen(
+            SimpleNamespace(
+                channel_id=11,
+                user_id=99,
+                guild_id=42,
+                member=SimpleNamespace(id=99, is_bot=True),
+            )
+        )
+        await listen(
+            SimpleNamespace(
+                channel_id=11,
+                user_id=77,
+                guild_id=42,
+                member=SimpleNamespace(id=77, is_bot=True),
+            )
+        )
+        await listen(
+            SimpleNamespace(
+                channel_id=12,
+                user_id=73,
+                guild_id=42,
+                member=SimpleNamespace(id=73, is_bot=False),
+            )
+        )
+        assert ctx.publish_typing.await_count == 1
+    finally:
+        await adapter.stop()
+
+
+async def test_typing_without_a_publish_sink_stays_silent(gateway):
+    import hikari
+
+    bot, _ = gateway
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(context())
+    try:
+        await bot.listeners[hikari.GuildTypingEvent](
+            SimpleNamespace(
+                channel_id=11,
+                user_id=73,
+                guild_id=42,
+                member=SimpleNamespace(id=73, is_bot=False),
+            )
+        )
+        await bot.listeners[hikari.GuildTypingEvent](
+            SimpleNamespace(
+                channel_id="11",
+                user_id=99,
+                guild_id=42,
+                member=SimpleNamespace(id=99, is_bot=True),
+            )
+        )
+    finally:
         await adapter.stop()

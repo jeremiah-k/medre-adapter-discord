@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 
 import hikari
@@ -41,6 +41,7 @@ class DiscordSession:
             [str, str, str, datetime, str, str, str, tuple[str, str] | None], None
         ],
         logger: logging.Logger,
+        on_typing: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> None:
         self._channels = {
             parse_channel(channel) for channel in config.channel_allowlist
@@ -103,9 +104,24 @@ class DiscordSession:
                 reply_reference(event),
             )
 
+        async def on_typing_event(event: hikari.GuildTypingEvent) -> None:
+            # One composing actor per event; other bots and the relay's own
+            # identity are never re-published even if the Gateway ever echoes
+            # them.
+            if not self._ready or int(event.channel_id) not in self._channels:
+                return
+            if (
+                on_typing is None
+                or event.member.is_bot
+                or (self._self_id is not None and int(event.user_id) == self._self_id)
+            ):
+                return
+            await on_typing(str(event.channel_id), str(event.user_id))
+
         self._started = began
         self.bot.subscribe(hikari.StartedEvent, on_started)
         self.bot.subscribe(hikari.GuildMessageCreateEvent, on_create)
+        self.bot.subscribe(hikari.GuildTypingEvent, on_typing_event)
 
     @property
     def bot_id(self) -> int | None:
@@ -152,6 +168,35 @@ class DiscordSession:
             await asyncio.gather(self._watch, return_exceptions=True)
         if self.bot.is_alive:
             await self.bot.close()
+
+    async def trigger_typing(self, channel: int) -> None:
+        """Pulse the channel's typing indicator; it expires on its own.
+
+        Refusals are sanitized and terminal, mapped like every sibling REST
+        method; the runtime counts typing failures without surface noise.
+        """
+        if not self._ready or not self.connected:
+            raise AdapterSendError("Discord Gateway is disconnected")
+        try:
+            async with asyncio.timeout(SEND_TIMEOUT):
+                await self.bot.rest.trigger_typing(channel)
+        except hikari.RateLimitTooLongError as exc:
+            raise AdapterSendError(
+                "Discord requested a retry delay",
+                retry_after_seconds=exc.retry_after,
+            ) from None
+        except hikari.NotFoundError:
+            raise AdapterPermanentError(
+                "Discord cannot pulse typing in a channel that no longer exists"
+            ) from None
+        except hikari.ClientHTTPResponseError:
+            raise AdapterPermanentError(
+                "Discord rejected the typing indicator"
+            ) from None
+        except Exception:
+            raise AdapterPermanentError(
+                "Discord typing acceptance is unknown"
+            ) from None
 
     async def send(
         self, channel: int, text: str, nonce: str, *, reply: str | None = None

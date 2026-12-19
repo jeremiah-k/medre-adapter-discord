@@ -20,6 +20,7 @@ from medre.core.contracts import (
     DuplicateEventError,
 )
 from medre.core.contracts.delivery import DeferredHandoffFailed
+from medre.core.contracts.typing import TypingActivity, TypingUpdate
 from medre.core.events.canonical import CanonicalEvent
 from medre.core.ingress.types import DurableIngressDeferredError
 from medre.core.rendering.renderer import RenderingResult
@@ -34,6 +35,10 @@ if TYPE_CHECKING:
 INGRESS_CAPACITY = 128
 INGRESS_RETRY_BUDGET = 1.0
 INGRESS_RETRY_INTERVAL = 0.05
+
+# One inbound composing pulse is relayed with Discord's own indicator
+# lifetime; it expires without a release message.
+TYPING_PULSE_SECONDS = 10.0
 
 # A native reply target is a positive Discord snowflake; anything else is a
 # malformed payload, not a guessable reference.
@@ -138,7 +143,12 @@ class DiscordAdapter(AdapterContract):
         self._ingress_error = False
         self._accepting = True
         try:
-            self._session = DiscordSession(self._config, self._on_message, ctx.logger)
+            self._session = DiscordSession(
+                self._config,
+                self._on_message,
+                ctx.logger,
+                on_typing=self._on_typing,
+            )
             await self._session.start()
             self._ingress = asyncio.create_task(
                 self._consume(ctx), name=f"discord-ingress:{self.adapter_id}"
@@ -182,6 +192,34 @@ class DiscordAdapter(AdapterContract):
             self._queue.put_nowait(event)
         except asyncio.QueueFull:
             self._dropped += 1
+
+    async def _on_typing(self, channel: str, user_id: str) -> None:
+        """Relay one native composing pulse as a transient activity claim."""
+        ctx = self.ctx
+        if ctx is None or ctx.publish_typing is None or not self._accepting:
+            return
+        try:
+            activity = TypingActivity(channel, user_id, True, TYPING_PULSE_SECONDS)
+        except (TypeError, ValueError):
+            return
+        await ctx.publish_typing(activity)
+
+    async def send_typing(self, update: TypingUpdate) -> None:
+        """Apply desired relay-identity activity under native lifecycle guards."""
+        session = self._session
+        if (
+            session is None
+            or not self._accepting
+            or update.target.adapter_id != self.adapter_id
+        ):
+            raise AdapterSendError("Discord session is unavailable")
+        if update.target.channel_id not in self._config.channel_allowlist:
+            raise AdapterPermanentError("Unconfigured Discord typing channel")
+        if not update.typing:
+            # Discord has no stop-typing endpoint; the indicator expires on
+            # its own, so a clear is satisfied without a native call.
+            return
+        await session.trigger_typing(int(update.target.channel_id))
 
     async def _consume(self, ctx: AdapterContext) -> None:
         while True:

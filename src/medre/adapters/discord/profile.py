@@ -12,4 +12,5 @@ CAPABILITIES = AdapterCapabilities(
     deletes="unsupported",
     direct_messages=False,
     max_text_chars=2_000,
+    typing=True,
 )

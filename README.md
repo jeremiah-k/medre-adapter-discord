@@ -42,8 +42,10 @@ threads, and forum posts are outside its scope.
 
 A reply target that core binds to the destination channel is delivered as a
 native Discord reply; it never pings the original author, and a vanished
-target sends as a plain message. Reactions, edits, deletes, attachments, and
-typing notifications remain outside this release.
+target sends as a plain message. Typing is relayed in both directions:
+composing members in allowed channels feed the relay's transient typing
+state, and routes that forward typing pulse the native indicator. Reactions,
+edits, deletes, and attachments remain outside this release.
 
 A message relayed from a Matrix room can appear as `[MA] River: See you at six`. Add an
 `origin_label` to the source adapter to show a name like `[MA] River/Workshop:`.
