@@ -143,20 +143,20 @@ _EMOJI_QUALIFIED_BASES = frozenset("\u2194\u203c\u2049\u2139")
 _EMOJI_MODIFIER_CODEPOINTS = frozenset(
     [*range(0x1F3FB, 0x1F400), *range(0x1F9B0, 0x1F9B4)]
 )
-_EMOJI_JOINERS = frozenset({"\u200d", "\ufe0f", "\u20e3"})
 _KEYCAP_BASE = "0123456789#*"
 
 
 def is_discord_emoji_token(key: object) -> bool:
-    """Return whether *key* is renderable as a Discord reaction emoji token.
+    """Return whether *key* is renderable as one Discord reaction emoji.
 
     Discord attaches Unicode emoji (symbol code points, optionally joined by
-    VS16 or ZWJ, completed as keycap sequences, or completed as the
-    fully-qualified form of the arrow, interrobang, and information marks)
-    and custom ``<:name:id>`` tokens; whitespace, control, or surrogate
-    bytes, non-symbol script text such as ``你好``, bare text symbols like
-    the math arrow, and bare ASCII reaction codes like ``+1`` fail before
-    the wire.
+    VS16, completed as keycap sequences, completed as the fully-qualified
+    form of the arrow, interrobang, and information marks, or ZWJ-joined
+    into one multi-codepoint emoji) and custom ``<:name:id>`` tokens;
+    whitespace, control, or surrogate bytes, non-symbol script text such as
+    ``你好``, bare text symbols like the math arrow, bare ASCII reaction
+    codes like ``+1``, and a second symbol standing beside an unjoined
+    first one fail before the wire.
     """
     if not isinstance(key, str) or not key or len(key) > _EMOJI_TOKEN_MAX_CHARS:
         return False
@@ -165,33 +165,50 @@ def is_discord_emoji_token(key: object) -> bool:
     if custom_emoji_parts(key) is not None:
         return True
     has_symbol = False
+    # Whether the last base ended with a ZWJ, so the next base continues
+    # the same emoji instead of starting a second one.
+    joined = False
     index = 0
     while index < len(key):
         char = key[index]
         if char in _KEYCAP_BASE and key[index + 1 : index + 3] == "\ufe0f\u20e3":
             # The ASCII base is emoji only together with its variation
             # selector and enclosing keycap.
-            has_symbol = True
+            if has_symbol and not joined:
+                return False
+            has_symbol, joined = True, False
             index += 3
             continue
         if char in _EMOJI_QUALIFIED_BASES and key[index + 1 : index + 2] == "\ufe0f":
             # Bases outside the symbol categories are emoji only together
             # with their variation selector.
-            has_symbol = True
+            if has_symbol and not joined:
+                return False
+            has_symbol, joined = True, False
             index += 2
             continue
         if char.isspace() or unicodedata.category(char) in {"Cc", "Cs", "Zl", "Zp"}:
             return False
         category = unicodedata.category(char)
-        if (
-            category in _EMOJI_BASE_CATEGORIES
-            or ord(char) in _EMOJI_MODIFIER_CODEPOINTS
-        ):
-            has_symbol = True
-        elif char not in _EMOJI_JOINERS:
+        if category in _EMOJI_BASE_CATEGORIES:
+            # One token is one complete emoji sequence: a second symbol is
+            # a separate emoji unless a ZWJ joins it to the previous base.
+            if has_symbol and not joined:
+                return False
+            has_symbol, joined = True, False
+        elif ord(char) in _EMOJI_MODIFIER_CODEPOINTS:
+            # A skin-tone or hair modifier extends the current sequence.
+            joined = False
+        elif char == "\u200d":
+            if not has_symbol:
+                return False
+            joined = True
+        elif char in ("\ufe0f", "\u20e3"):
+            joined = False
+        else:
             return False
         index += 1
-    return has_symbol
+    return has_symbol and not joined
 
 
 def validate_destination(target_channel: object, allowlist: tuple[str, ...]) -> None:

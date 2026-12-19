@@ -281,6 +281,46 @@ async def test_unrenderable_reaction_key_keeps_readable_prose(renderer):
 
 
 @pytest.mark.parametrize(
+    "key",
+    [
+        "👍👍",  # two symbols standing side by side are two emoji
+        "👍🏻👍",  # a modifier ends its sequence; the next base is a second
+        "👍\u200d",  # a ZWJ with no joined base is an incomplete sequence
+    ],
+)
+async def test_multi_emoji_keys_keep_readable_prose(renderer, key):
+    # A reaction send carries exactly one emoji; a key holding several
+    # sequences is not one reaction, so the prose form carries it.
+    from medre.adapters.discord.adapter import is_discord_emoji_token
+
+    assert is_discord_emoji_token(key) is False
+    event = reaction(key=key, ref=NativeRef(TARGET, CHANNEL, "111"))
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert "reaction" not in result.payload
+    assert result.fallback_applied == "relation_reaction"
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "👍",  # single unqualified symbol
+        "1️⃣",  # completed keycap sequence
+        "\u2194\ufe0f",  # fully-qualified arrow
+        "👍\ufe0f",  # VS16-completed symbol
+        "👍\U0001f3fb",  # skin-tone modifier completes the same sequence
+        "👨\u200d👩\u200d👧",  # one ZWJ-joined family emoji
+    ],
+)
+async def test_single_sequence_keys_render_natively(renderer, key):
+    from medre.adapters.discord.adapter import is_discord_emoji_token
+
+    assert is_discord_emoji_token(key) is True
+    event = reaction(key=key, ref=NativeRef(TARGET, CHANNEL, "111"))
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert result.payload["reaction"] == key
+
+
+@pytest.mark.parametrize(
     "event",
     [
         reaction(),  # no native target resolved
