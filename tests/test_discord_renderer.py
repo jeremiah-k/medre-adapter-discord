@@ -238,6 +238,15 @@ async def test_custom_emoji_key_reaches_the_payload_verbatim(renderer):
     assert result.payload["reaction"] == "<:shake:999>"
 
 
+async def test_fully_qualified_arrow_key_renders_the_native_reaction(renderer):
+    # The math-category arrow is an emoji only in its fully-qualified VS16
+    # form; the destination-resolved reaction renders natively instead of
+    # degrading to prose.
+    event = reaction(key="\u2194\ufe0f", ref=NativeRef(TARGET, CHANNEL, "111"))
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert result.payload["reaction"] == "\u2194\ufe0f"
+
+
 async def test_unrenderable_reaction_key_keeps_readable_prose(renderer):
     event = reaction(key="+1", ref=NativeRef(TARGET, CHANNEL, "111"))
     result = await render(renderer, event, target_channel=CHANNEL)

@@ -132,8 +132,12 @@ def custom_emoji_parts(token: str) -> tuple[str, int] | None:
 # number code points in other scripts are text, never reaction keys. The
 # modifier-symbol category counts only as its emoji members — the skin-tone
 # and hair modifiers — never as the bare ASCII spacing symbols it also
-# carries.
+# carries. A handful of emoji live outside the symbol categories entirely —
+# the math-category arrow and the punctuation- and letter-category
+# interrobang and information marks — and count as emoji only in their
+# fully-qualified VS16 form, never as the bare text symbols.
 _EMOJI_BASE_CATEGORIES = frozenset({"So"})
+_EMOJI_QUALIFIED_BASES = frozenset("\u2194\u203c\u2049\u2139")
 _EMOJI_MODIFIER_CODEPOINTS = frozenset(
     [*range(0x1F3FB, 0x1F400), *range(0x1F9B0, 0x1F9B4)]
 )
@@ -145,9 +149,11 @@ def is_discord_emoji_token(key: object) -> bool:
     """Return whether *key* is renderable as a Discord reaction emoji token.
 
     Discord attaches Unicode emoji (symbol code points, optionally joined by
-    VS16 or ZWJ, or completed as keycap sequences) and custom ``<:name:id>``
-    tokens; whitespace, control, or surrogate bytes, non-symbol script text
-    such as ``你好``, and bare ASCII reaction codes like ``+1`` fail before
+    VS16 or ZWJ, completed as keycap sequences, or completed as the
+    fully-qualified form of the arrow, interrobang, and information marks)
+    and custom ``<:name:id>`` tokens; whitespace, control, or surrogate
+    bytes, non-symbol script text such as ``你好``, bare text symbols like
+    the math arrow, and bare ASCII reaction codes like ``+1`` fail before
     the wire.
     """
     if not isinstance(key, str) or not key or len(key) > _EMOJI_TOKEN_MAX_CHARS:
@@ -163,6 +169,12 @@ def is_discord_emoji_token(key: object) -> bool:
             # selector and enclosing keycap.
             has_symbol = True
             index += 3
+            continue
+        if char in _EMOJI_QUALIFIED_BASES and key[index + 1 : index + 2] == "\ufe0f":
+            # Bases outside the symbol categories are emoji only together
+            # with their variation selector.
+            has_symbol = True
+            index += 2
             continue
         if char.isspace() or unicodedata.category(char) in {"Cc", "Cs", "Zl", "Zp"}:
             return False

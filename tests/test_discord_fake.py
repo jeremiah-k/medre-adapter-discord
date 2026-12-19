@@ -523,7 +523,22 @@ async def test_fake_delivers_the_native_reaction_payload_and_pins_the_flip():
             )
         )
         assert hair.native_message_id is None
+        # Bases outside the symbol categories are emoji only in their
+        # fully-qualified VS16 form; the bare text symbols stay invalid.
+        for key in ("\u2194\ufe0f", "\u203c\ufe0f", "\u2049\ufe0f", "\u2139\ufe0f"):
+            qualified = await fake.deliver(
+                RenderingResult(
+                    "source",
+                    "discord_bridge",
+                    SAMPLE_CHANNEL,
+                    {"reaction": key, "reaction_target": "18446744073709551615"},
+                )
+            )
+            assert qualified.native_message_id is None
         for payload in (
+            {"reaction": "\u2194", "reaction_target": "5"},
+            {"reaction": "\u2139", "reaction_target": "5"},
+            {"reaction": "1\ufe0f", "reaction_target": "5"},
             {"reaction": "+1", "reaction_target": "5"},
             {"reaction": "你好", "reaction_target": "5"},
             {"reaction": "^", "reaction_target": "5"},
