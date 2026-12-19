@@ -1817,8 +1817,12 @@ async def test_edit_identity_and_stale_boundary(gateway):
         bucket_start = start.replace(
             microsecond=(start.microsecond // granularity) * granularity
         )
+        before_bucket = ctx.admit_inbound.await_count
         await listen(update_for(bucket_start))
         await drain()
+        # The bucket-start update admits on its own: a dropped event cannot
+        # pass on the earlier edit's admission or its recorded count.
+        assert ctx.admit_inbound.await_count == before_bucket + 1
         admitted = ctx.admit_inbound.await_count
         assert ctx.admit_inbound.await_args.args[0].event_kind == "message.edited"
         await listen(update_for(bucket_start - timedelta(milliseconds=1)))
