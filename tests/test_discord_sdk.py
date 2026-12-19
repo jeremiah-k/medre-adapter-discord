@@ -1931,9 +1931,12 @@ async def test_loopback_rest_run_carries_no_payload_records(gateway, caplog):
         text = caplog.text
         # The payload-bearing TRACE records are dropped and the rate-limit
         # warning is rewritten to the operational fact: no Discord payload
-        # text reaches diagnostics.
+        # text reaches diagnostics. This run asked for a delay far past the
+        # SDK's maximum, so it refused without waiting — the rewrite is the
+        # same fact as the waited path, with no backoff claim.
         assert "example-secret-body" not in text
-        assert "rate limited a REST request" in text
+        assert "Discord rate limited a REST request\n" in text
+        assert "backed off" not in text
     finally:
         if client is not None and client.is_alive:
             await client.close()

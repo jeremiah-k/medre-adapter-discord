@@ -28,15 +28,18 @@ class _RestLogSanitizer(logging.Filter):
     """Rewrite SDK REST log records that carry Discord's payload text.
 
     Hikari logs its rate-limit warnings with the raw ``message`` field of
-    Discord's 429 body, so those records are rewritten to the operational
-    fact. Below warning level its REST logger emits the raw HTTP request
-    and response records, headers and bodies included, so those records
-    are dropped before propagation delivers them to diagnostics.
+    Discord's 429 body, and it logs before comparing the requested delay
+    with its configured maximum — so the record fires whether the SDK
+    waits or refuses and raises. Those records are rewritten to the one
+    operational fact both paths share. Below warning level its REST
+    logger emits the raw HTTP request and response records, headers and
+    bodies included, so those records are dropped before propagation
+    delivers them to diagnostics.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
         if record.msg.startswith("rate limited"):
-            record.msg = "Discord rate limited a REST request; the SDK backed off"
+            record.msg = "Discord rate limited a REST request"
             record.args = ()
         elif record.levelno < logging.WARNING:
             return False
