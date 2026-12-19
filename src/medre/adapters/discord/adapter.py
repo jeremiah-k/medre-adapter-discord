@@ -320,7 +320,9 @@ class DiscordAdapter(AdapterContract):
         self._accepting = False
         self._ingress_error = False
         self._dropped = 0
-        self._relay_deleted: dict[str, None] = {}
+        # Each entry holds one claim per outstanding delete attempt, so an
+        # attempt's release never touches a concurrent attempt's claim.
+        self._relay_deleted: dict[str, dict[object, None]] = {}
         self._edit_gates: dict[tuple[int, str], _EditGate] = {}
 
     async def start(self, ctx: AdapterContext) -> None:
@@ -395,14 +397,18 @@ class DiscordAdapter(AdapterContract):
         except asyncio.QueueFull:
             self._dropped += 1
 
-    def _remember_relay_delete(self, message_id: str) -> None:
-        self._relay_deleted[message_id] = None
+    def _remember_relay_delete(self, message_id: str, claim: object) -> None:
+        self._relay_deleted.setdefault(message_id, {})[claim] = None
         while len(self._relay_deleted) > _RELAY_DELETE_MEMORY:
             del self._relay_deleted[next(iter(self._relay_deleted))]
 
-    def _forget_relay_delete(self, message_id: str) -> None:
-        """Drop one remembered delete this attempt did not perform."""
-        self._relay_deleted.pop(message_id, None)
+    def _forget_relay_delete(self, message_id: str, claim: object) -> None:
+        """Drop one attempt's claim; the entry survives any other claim."""
+        claims = self._relay_deleted.get(message_id)
+        if claims is not None:
+            claims.pop(claim, None)
+            if not claims:
+                del self._relay_deleted[message_id]
 
     @contextlib.asynccontextmanager
     async def _edit_target_gate(self, channel: int, target: str) -> AsyncIterator[None]:
@@ -668,28 +674,28 @@ class DiscordAdapter(AdapterContract):
                     )
                 native_id = None
             elif operation.kind == "delete":
-                # A delete the relay performed itself echoes back as a
-                # Gateway event without an author; remember the target before
-                # the call, because the echo can arrive before the HTTP
-                # response does. The reservation releases whenever this
-                # attempt proves it placed nothing that landed: a definite
+                # A delete the relay performs itself echoes back as a
+                # Gateway event without an author; hold the target's
+                # reservation before the call, because the echo can arrive
+                # before the HTTP response does. Each attempt holds its own
+                # claim and releases exactly that claim when its outcome
+                # proves it placed nothing that landed: a definite
                 # non-submission or refusal, or an Unknown Message answer
-                # saying another actor performed the delete. An earlier mark
-                # for the same target stays, so a concurrent or past
-                # operation's echo suppression is never cleared from under
-                # it.
-                reserved_by_this_attempt = operation.target not in self._relay_deleted
-                self._remember_relay_delete(operation.target)
+                # saying another actor performed the delete. A concurrent
+                # attempt's claim survives, so its echo suppression is never
+                # cleared from under it; success, unknown acceptance,
+                # timeout, and cancellation keep their claims.
+                claim = object()
+                self._remember_relay_delete(operation.target, claim)
                 try:
                     performed = await self._session.delete_message(
                         channel, operation.target
                     )
                 except (DeleteNotSubmitted, DeleteRefused):
-                    if reserved_by_this_attempt:
-                        self._forget_relay_delete(operation.target)
+                    self._forget_relay_delete(operation.target, claim)
                     raise
-                if not performed and reserved_by_this_attempt:
-                    self._forget_relay_delete(operation.target)
+                if not performed:
+                    self._forget_relay_delete(operation.target, claim)
                 native_id = None
             else:
                 # A reaction attaches to the target in place and mints no

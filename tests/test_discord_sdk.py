@@ -1575,6 +1575,69 @@ async def test_delete_reservation_releases_only_for_own_definite_failures(gatewa
         await adapter.stop()
 
 
+async def test_concurrent_delete_attempts_do_not_clear_each_others_reservations(
+    gateway,
+):
+    import hikari
+
+    bot, _ = gateway
+    ctx = context()
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(ctx)
+    try:
+        listen = bot.listeners[hikari.GuildMessageDeleteEvent]
+
+        async def drain():
+            async with asyncio.timeout(1):
+                await adapter._queue.join()
+
+        unknown_message = hikari.NotFoundError(
+            "http://loopback",
+            {},
+            b'{"code": 10008, "message": "Unknown Message"}',
+            message="Unknown Message",
+            code=10008,
+        )
+        second_held = asyncio.Event()
+        arrivals = 0
+
+        async def racing_delete(channel, message_id):
+            # The attempt that reaches the REST boundary first waits until
+            # the concurrent attempt holds its own claim, then answers
+            # Unknown Message while the second attempt's delete succeeds.
+            nonlocal arrivals
+            arrivals += 1
+            if arrivals == 1:
+                await asyncio.wait_for(second_held.wait(), 1)
+                raise unknown_message
+            second_held.set()
+            return None
+
+        bot.rest.delete_message.side_effect = racing_delete
+        outcomes = await asyncio.gather(
+            adapter.deliver(
+                RenderingResult("source", "discord_bridge", "11", {"delete": "63"})
+            ),
+            adapter.deliver(
+                RenderingResult("source", "discord_bridge", "11", {"delete": "63"})
+            ),
+        )
+        bot.rest.delete_message.side_effect = None
+        assert outcomes[0].native_message_id is None
+        assert outcomes[1].native_message_id is None
+
+        # The Unknown Message answer releases the failing attempt's own
+        # claim only: the successful attempt's claim still suppresses the
+        # echo of the delete it performed, so the event never enters the
+        # route as a foreign deletion.
+        suppressed = ctx.admit_inbound.await_count
+        await listen(SimpleNamespace(channel_id=11, message_id=63, guild_id=42))
+        await drain()
+        assert ctx.admit_inbound.await_count == suppressed
+    finally:
+        await adapter.stop()
+
+
 async def test_hikari_rest_rate_limit_records_reach_diagnostics_sanitized(
     gateway, caplog
 ):
