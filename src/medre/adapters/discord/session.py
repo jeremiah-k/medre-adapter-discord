@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 
 import hikari
@@ -10,6 +10,7 @@ from aiohttp import ClientConnectionError
 from hikari.messages import MessageReferenceType
 from medre.core.contracts import AdapterPermanentError, AdapterSendError
 
+from .adapter import custom_emoji_parts
 from .config import DiscordConfig, parse_channel
 
 START_TIMEOUT = 20
@@ -17,6 +18,50 @@ SEND_TIMEOUT = 8
 RATE_LIMIT_WAIT = 3
 REST_RETRY_DELAY = 1.0
 RETRYABLE_HTTP_STATUSES = frozenset((500, 502, 503, 504))
+
+# Discord's error code for an absent message target; other 404 codes identify
+# a different missing resource and never establish the message's state.
+UNKNOWN_MESSAGE_CODE = 10008
+
+
+class _RestLogSanitizer(logging.Filter):
+    """Rewrite SDK REST log records that carry Discord's payload text.
+
+    Hikari logs its rate-limit warnings with the raw ``message`` field of
+    Discord's 429 body, so those records are rewritten to the operational
+    fact. Below warning level its REST logger emits the raw HTTP request
+    and response records, headers and bodies included, so those records
+    are dropped before propagation delivers them to diagnostics.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.msg.startswith("rate limited"):
+            record.msg = "Discord rate limited a REST request; the SDK backed off"
+            record.args = ()
+        elif record.levelno < logging.WARNING:
+            return False
+        return True
+
+
+def _install_rest_log_sanitizer() -> None:
+    rest_logger = logging.getLogger("hikari.rest")
+    if not any(isinstance(f, _RestLogSanitizer) for f in rest_logger.filters):
+        rest_logger.addFilter(_RestLogSanitizer())
+
+
+class DeleteRefused(AdapterPermanentError):
+    """Discord answered a delete with a refusal, so nothing was removed."""
+
+
+class DeleteNotSubmitted(AdapterSendError):
+    """Discord did not apply the delete, so nothing was removed.
+
+    Raised for a disconnected Gateway, where no request leaves, and for a
+    definitive rate-limit refusal, where the DELETE may already have
+    reached Discord and been refused without being applied. A caller may
+    release this attempt's own echo reservation: nothing landed, and an
+    earlier or concurrent operation's reservation is not affected.
+    """
 
 
 def startup_reason(exc: Exception) -> str:
@@ -41,7 +86,16 @@ class DiscordSession:
             [str, str, str, datetime, str, str, str, tuple[str, str] | None], None
         ],
         logger: logging.Logger,
+        on_typing: Callable[[str, str], Awaitable[None]] | None = None,
+        on_reaction: (
+            Callable[[str, str, str, str | None, str, str], None] | None
+        ) = None,
+        on_edit: (
+            Callable[[str, str, str, datetime, str, str, str | None], None] | None
+        ) = None,
+        on_delete: Callable[[str, str, str], None] | None = None,
     ) -> None:
+        _install_rest_log_sanitizer()
         self._channels = {
             parse_channel(channel) for channel in config.channel_allowlist
         }
@@ -50,9 +104,16 @@ class DiscordSession:
         self.failed = False
         self._log = logger
         self._watch: asyncio.Task[None] | None = None
+        # Typing and reaction events ride non-privileged intents; no
+        # Developer Portal toggle beyond Message Content is required.
         self.bot = hikari.GatewayBot(
             config.bot_token,
-            intents=hikari.Intents.MESSAGE_CONTENT | hikari.Intents.GUILD_MESSAGES,
+            intents=(
+                hikari.Intents.MESSAGE_CONTENT
+                | hikari.Intents.GUILD_MESSAGES
+                | hikari.Intents.GUILD_MESSAGE_REACTIONS
+                | hikari.Intents.GUILD_MESSAGE_TYPING
+            ),
             max_retries=0,
             max_rate_limit=RATE_LIMIT_WAIT,
             banner=None,
@@ -103,9 +164,102 @@ class DiscordSession:
                 reply_reference(event),
             )
 
+        async def on_typing_event(event: hikari.GuildTypingEvent) -> None:
+            # One composing actor per event; other bots and the relay's own
+            # identity are never re-published even if the Gateway ever echoes
+            # them.
+            if not self._ready or int(event.channel_id) not in self._channels:
+                return
+            if (
+                on_typing is None
+                or event.member.is_bot
+                or (self._self_id is not None and int(event.user_id) == self._self_id)
+            ):
+                return
+            await on_typing(str(event.channel_id), str(event.user_id))
+
+        def reaction_token(event: hikari.GuildReactionAddEvent) -> str | None:
+            # The exact Discord emoji token: a Unicode character or a custom
+            # <:name:id>/<a:name:id> mention. Unknown shapes are dropped
+            # rather than guessed.
+            if event.emoji_id is None:
+                name = event.emoji_name
+                return name if isinstance(name, str) and name.strip() else None
+            name = event.emoji_name
+            if not isinstance(name, str) or not name:
+                return None
+            return f"<{'a' if event.is_animated else ''}:{name}:{event.emoji_id}>"
+
+        async def on_reaction_add(event: hikari.GuildReactionAddEvent) -> None:
+            if not self._ready or int(event.channel_id) not in self._channels:
+                return
+            member = event.member
+            if (
+                on_reaction is None
+                or (member is not None and member.is_bot)
+                or (self._self_id is not None and int(event.user_id) == self._self_id)
+            ):
+                return
+            token = reaction_token(event)
+            if token is None:
+                return
+            member = event.member
+            on_reaction(
+                str(event.channel_id),
+                str(event.message_id),
+                str(event.user_id),
+                member.display_name if member else None,
+                str(event.guild_id),
+                token,
+            )
+
+        async def on_update(event: hikari.GuildMessageUpdateEvent) -> None:
+            # A canonical edit needs the edited body and its edit instant;
+            # bot and webhook edits, embed/pin lazy updates, and the relay's
+            # own echoes are not content edits. Partial updates deserialize
+            # absent fields as hikari's UNDEFINED, so the instant and the
+            # author are checked by type, never by presence alone.
+            if not self._ready or int(event.channel_id) not in self._channels:
+                return
+            if on_edit is None or event.is_bot or event.is_webhook:
+                return
+            message = event.message
+            if not isinstance(message.edited_timestamp, datetime):
+                return
+            content = message.content
+            if not isinstance(content, str) or not content.strip():
+                return
+            author = message.author
+            if author is hikari.undefined.UNDEFINED or (
+                self._self_id is not None and int(author.id) == self._self_id
+            ):
+                return
+            member = message.member
+            on_edit(
+                str(event.channel_id),
+                str(event.message_id),
+                content,
+                message.edited_timestamp,
+                str(event.guild_id),
+                str(author.id),
+                member.display_name if member else author.display_name,
+            )
+
+        async def on_delete_event(event: hikari.GuildMessageDeleteEvent) -> None:
+            # Bulk clears are a separate event and stay unmapped.
+            if not self._ready or int(event.channel_id) not in self._channels:
+                return
+            if on_delete is None:
+                return
+            on_delete(str(event.channel_id), str(event.message_id), str(event.guild_id))
+
         self._started = began
         self.bot.subscribe(hikari.StartedEvent, on_started)
         self.bot.subscribe(hikari.GuildMessageCreateEvent, on_create)
+        self.bot.subscribe(hikari.GuildTypingEvent, on_typing_event)
+        self.bot.subscribe(hikari.GuildReactionAddEvent, on_reaction_add)
+        self.bot.subscribe(hikari.GuildMessageUpdateEvent, on_update)
+        self.bot.subscribe(hikari.GuildMessageDeleteEvent, on_delete_event)
 
     @property
     def bot_id(self) -> int | None:
@@ -152,6 +306,172 @@ class DiscordSession:
             await asyncio.gather(self._watch, return_exceptions=True)
         if self.bot.is_alive:
             await self.bot.close()
+
+    async def trigger_typing(self, channel: int) -> None:
+        """Pulse the channel's typing indicator; it expires on its own.
+
+        Refusals are sanitized and terminal, mapped like every sibling REST
+        method; the runtime counts typing failures without surface noise.
+        """
+        if not self._ready or not self.connected:
+            raise AdapterSendError("Discord Gateway is disconnected")
+        try:
+            async with asyncio.timeout(SEND_TIMEOUT):
+                await self.bot.rest.trigger_typing(channel)
+        except hikari.RateLimitTooLongError as exc:
+            raise AdapterSendError(
+                "Discord requested a retry delay",
+                retry_after_seconds=exc.retry_after,
+            ) from None
+        except hikari.NotFoundError:
+            raise AdapterPermanentError(
+                "Discord cannot pulse typing in a channel that no longer exists"
+            ) from None
+        except hikari.ClientHTTPResponseError:
+            raise AdapterPermanentError(
+                "Discord rejected the typing indicator"
+            ) from None
+        except Exception:
+            raise AdapterPermanentError(
+                "Discord typing acceptance is unknown"
+            ) from None
+
+    async def add_reaction(self, channel: int, message_id: str, emoji: str) -> None:
+        """Attach one emoji to a message; duplicates are accepted by Discord.
+
+        The reaction carries no native message identity, so nothing is
+        returned for core to persist as an outbound ref. A custom emoji
+        mention travels as Discord's ``name:id`` REST form, never as the
+        raw angle-bracket token.
+        """
+        if not self._ready or not self.connected:
+            raise AdapterSendError("Discord Gateway is disconnected")
+        try:
+            async with asyncio.timeout(SEND_TIMEOUT):
+                parts = custom_emoji_parts(emoji)
+                if parts is not None:
+                    name, emoji_id = parts
+                    await self.bot.rest.add_reaction(
+                        channel, int(message_id), name, emoji_id=emoji_id
+                    )
+                else:
+                    await self.bot.rest.add_reaction(channel, int(message_id), emoji)
+        except hikari.RateLimitTooLongError as exc:
+            raise AdapterSendError(
+                "Discord requested a retry delay",
+                retry_after_seconds=exc.retry_after,
+            ) from None
+        except hikari.NotFoundError:
+            raise AdapterPermanentError(
+                "Discord cannot react to a message that no longer exists"
+            ) from None
+        except hikari.ClientHTTPResponseError:
+            raise AdapterPermanentError("Discord rejected the reaction") from None
+        except Exception:
+            raise AdapterPermanentError(
+                "Discord reaction acceptance is unknown; inspect the channel before replay"
+            ) from None
+
+    async def edit_message(self, channel: int, message_id: str, text: str) -> None:
+        """Replace a message body; edits carry no nonce, so retry is idempotent.
+
+        The edit keeps the target's native identity, so nothing is returned
+        for core to persist as an outbound ref. A definite refusal on the
+        first attempt is terminal; the same refusal after a retryable first
+        attempt leaves the earlier submission's outcome unknown instead.
+        """
+        if not self._ready or not self.connected:
+            raise AdapterSendError("Discord Gateway is disconnected")
+        try:
+            async with asyncio.timeout(SEND_TIMEOUT):
+                for retry in (False, True):
+                    try:
+                        await self.bot.rest.edit_message(channel, int(message_id), text)
+                        break
+                    except hikari.RateLimitTooLongError as exc:
+                        if retry:
+                            raise AdapterSendError(
+                                "Discord edit acceptance is unknown; inspect the channel before replay",
+                                transient=False,
+                                retry_after_seconds=exc.retry_after,
+                            ) from None
+                        raise AdapterSendError(
+                            "Discord requested a retry delay",
+                            retry_after_seconds=exc.retry_after,
+                        ) from None
+                    except hikari.NotFoundError:
+                        if retry:
+                            # A retry runs only after a retryable first
+                            # attempt, which may already have applied; the
+                            # target's absence proves nothing about that
+                            # submission's outcome.
+                            raise
+                        raise AdapterPermanentError(
+                            "Discord cannot edit a message that no longer exists"
+                        ) from None
+                    except hikari.ClientHTTPResponseError:
+                        if retry:
+                            # A retryable first attempt may already have
+                            # applied, so a refusal now proves nothing.
+                            raise
+                        raise AdapterPermanentError(
+                            "Discord rejected the edit"
+                        ) from None
+                    except hikari.HTTPError as exc:
+                        retryable = (
+                            isinstance(exc, hikari.HTTPResponseError)
+                            and exc.status in RETRYABLE_HTTP_STATUSES
+                        ) or isinstance(
+                            exc.__cause__, (TimeoutError, ClientConnectionError)
+                        )
+                        if retry or not retryable:
+                            raise
+                    await asyncio.sleep(REST_RETRY_DELAY)
+                else:
+                    raise AssertionError(
+                        "both Discord edit attempts exited without an outcome"
+                    )
+        except AdapterSendError:
+            raise
+        except Exception:
+            raise AdapterPermanentError(
+                "Discord edit acceptance is unknown; inspect the channel before replay"
+            ) from None
+
+    async def delete_message(self, channel: int, message_id: str) -> bool:
+        """Remove a message; report whether Discord performed the delete.
+
+        The delete keeps the target's native identity, so nothing is
+        returned for core to persist as an outbound ref. A disconnected
+        Gateway raises :class:`DeleteNotSubmitted` before any request
+        leaves, and a definitive rate-limit refusal raises it with the
+        delete unapplied even when Discord received the request, so the
+        caller can release its own echo reservation without touching an
+        earlier one. Only Discord's Unknown Message response establishes an
+        already-absent target; any other 404 refuses the delete without
+        establishing where the message went.
+        """
+        if not self._ready or not self.connected:
+            raise DeleteNotSubmitted("Discord Gateway is disconnected")
+        try:
+            async with asyncio.timeout(SEND_TIMEOUT):
+                await self.bot.rest.delete_message(channel, int(message_id))
+        except hikari.NotFoundError as exc:
+            if exc.code != UNKNOWN_MESSAGE_CODE:
+                raise DeleteRefused("Discord rejected the delete") from None
+            return False
+        except hikari.RateLimitTooLongError as exc:
+            raise DeleteNotSubmitted(
+                "Discord requested a retry delay before the delete",
+                retry_after_seconds=exc.retry_after,
+            ) from None
+        except hikari.ClientHTTPResponseError:
+            raise DeleteRefused("Discord rejected the delete") from None
+        except Exception:
+            raise AdapterPermanentError(
+                "Discord delete acceptance is unknown; inspect the channel before replay"
+            ) from None
+        return True
 
     async def send(
         self, channel: int, text: str, nonce: str, *, reply: str | None = None

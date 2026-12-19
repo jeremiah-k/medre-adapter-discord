@@ -1,6 +1,8 @@
 import asyncio
+import hashlib
 import logging
-from datetime import UTC, datetime
+import traceback
+from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -34,6 +36,12 @@ def gateway(monkeypatch):
                 create_message=AsyncMock(
                     return_value=SimpleNamespace(id=1234, channel_id=11)
                 ),
+                trigger_typing=AsyncMock(),
+                add_reaction=AsyncMock(),
+                edit_message=AsyncMock(
+                    return_value=SimpleNamespace(id=18446744073709551615, channel_id=11)
+                ),
+                delete_message=AsyncMock(),
             )
             self.start_error = None
 
@@ -110,9 +118,11 @@ async def test_gateway_filter_readiness_and_rest_handoff(gateway):
     adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "example-secret"))
     await adapter.start(ctx)
     try:
-        assert (
-            options["intents"]
-            == hikari.Intents.MESSAGE_CONTENT | hikari.Intents.GUILD_MESSAGES
+        assert options["intents"] == (
+            hikari.Intents.MESSAGE_CONTENT
+            | hikari.Intents.GUILD_MESSAGES
+            | hikari.Intents.GUILD_MESSAGE_REACTIONS
+            | hikari.Intents.GUILD_MESSAGE_TYPING
         )
         assert options["max_retries"] == 0
         assert (await adapter.health_check()).health == "healthy"
@@ -158,6 +168,7 @@ async def test_gateway_filter_readiness_and_rest_handoff(gateway):
             await adapter.deliver(result)
         assert "example-secret" not in str(error.value)
         assert error.value.__suppress_context__
+        assert "example-secret" not in "".join(traceback.format_exception(error.value))
         bot.shards[0].is_connected = False
         assert (await adapter.health_check()).health == "degraded"
     finally:
@@ -596,7 +607,10 @@ async def test_gateway_resume_and_rest_retry_over_loopback(monkeypatch):
                 assert await admitted.get() == "33"
             assert [record["op"] for record in handshakes] == [2, 6]
             assert handshakes[0]["d"]["intents"] == int(
-                hikari.Intents.GUILD_MESSAGES | hikari.Intents.MESSAGE_CONTENT
+                hikari.Intents.GUILD_MESSAGES
+                | hikari.Intents.MESSAGE_CONTENT
+                | hikari.Intents.GUILD_MESSAGE_REACTIONS
+                | hikari.Intents.GUILD_MESSAGE_TYPING
             )
             assert handshakes[1]["d"]["session_id"] == "fixture-session"
             assert handshakes[1]["d"]["seq"] == 3
@@ -738,3 +752,1457 @@ async def test_cancelled_native_send_checkpoints_uncertainty(gateway):
         sending.cancel()
         await asyncio.gather(sending, return_exceptions=True)
         await adapter.stop()
+
+
+async def test_typing_rest_pulse_and_guild_typing_ingest(gateway):
+    import hikari
+    from medre.core.contracts import AdapterSendError
+    from medre.core.contracts.typing import TypingActivity, TypingTarget, TypingUpdate
+
+    bot, _ = gateway
+    ctx = context()
+    ctx.publish_typing = AsyncMock(return_value=True)
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    # A stopped or foreign session is a transient unavailability, aligned
+    # with the other adapters' typing port.
+    with pytest.raises(AdapterSendError, match="unavailable"):
+        await adapter.send_typing(TypingUpdate(TypingTarget("other", "11"), 10))
+    await adapter.start(ctx)
+    try:
+        await adapter.send_typing(
+            TypingUpdate(TypingTarget("discord_bridge", "11"), 10)
+        )
+        bot.rest.trigger_typing.assert_awaited_once_with(11)
+
+        # A zero timeout clears the relay's own indicator; Discord has no
+        # stop-typing endpoint, so no native call is made.
+        bot.rest.trigger_typing.reset_mock()
+        await adapter.send_typing(TypingUpdate(TypingTarget("discord_bridge", "11"), 0))
+        bot.rest.trigger_typing.assert_not_called()
+
+        with pytest.raises(AdapterSendError, match="unavailable"):
+            await adapter.send_typing(TypingUpdate(TypingTarget("other", "11"), 10))
+        with pytest.raises(AdapterPermanentError, match="typing channel"):
+            await adapter.send_typing(
+                TypingUpdate(TypingTarget("discord_bridge", "999"), 10)
+            )
+
+        # The typing pulse maps errors like every sibling REST method.
+        from hikari.internal import routes as hikari_routes
+
+        bot.rest.trigger_typing.reset_mock()
+        route = hikari_routes.Route("POST", "/channels/{channel}/typing")
+        rate_limited = hikari.RateLimitTooLongError(
+            route=hikari_routes.CompiledRoute("0", route, "/channels/11/typing"),
+            is_global=False,
+            retry_after=30.0,
+            max_retry_after=30.0,
+            reset_at=0.0,
+            limit=1,
+            period=1.0,
+        )
+        bot.rest.trigger_typing.side_effect = rate_limited
+        with pytest.raises(AdapterSendError) as error:
+            await adapter.send_typing(
+                TypingUpdate(TypingTarget("discord_bridge", "11"), 10)
+            )
+        assert error.value.retry_after_seconds == 30
+        bot.rest.trigger_typing.side_effect = hikari.NotFoundError(
+            "http://loopback", {}, b"gone"
+        )
+        with pytest.raises(AdapterPermanentError, match="no longer exists"):
+            await adapter.send_typing(
+                TypingUpdate(TypingTarget("discord_bridge", "11"), 10)
+            )
+        bot.rest.trigger_typing.side_effect = TimeoutError("example-secret")
+        with pytest.raises(
+            AdapterPermanentError, match="typing acceptance is unknown"
+        ) as error:
+            await adapter.send_typing(
+                TypingUpdate(TypingTarget("discord_bridge", "11"), 10)
+            )
+        assert (
+            "example-secret" not in f"{error.value.__class__.__name__}: {error.value}"
+        )
+        assert error.value.__suppress_context__
+        assert "example-secret" not in "".join(traceback.format_exception(error.value))
+        bot.rest.trigger_typing.side_effect = None
+
+        listen = bot.listeners[hikari.GuildTypingEvent]
+        await listen(
+            SimpleNamespace(
+                channel_id=11,
+                user_id=73,
+                guild_id=42,
+                member=SimpleNamespace(id=73, is_bot=False),
+            )
+        )
+        ctx.publish_typing.assert_awaited_once()
+        activity = ctx.publish_typing.await_args.args[0]
+        assert isinstance(activity, TypingActivity)
+        assert activity.channel_id == "11"
+        assert activity.sender_id == "73"
+        assert activity.typing is True
+        assert 0 < activity.duration_seconds <= 10.0
+
+        # The relay bot's own composing state and other bots' pulses are
+        # never re-published.
+        await listen(
+            SimpleNamespace(
+                channel_id=11,
+                user_id=99,
+                guild_id=42,
+                member=SimpleNamespace(id=99, is_bot=True),
+            )
+        )
+        await listen(
+            SimpleNamespace(
+                channel_id=11,
+                user_id=77,
+                guild_id=42,
+                member=SimpleNamespace(id=77, is_bot=True),
+            )
+        )
+        await listen(
+            SimpleNamespace(
+                channel_id=12,
+                user_id=73,
+                guild_id=42,
+                member=SimpleNamespace(id=73, is_bot=False),
+            )
+        )
+        assert ctx.publish_typing.await_count == 1
+    finally:
+        await adapter.stop()
+
+
+async def test_typing_without_a_publish_sink_stays_silent(gateway):
+    import hikari
+
+    bot, _ = gateway
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(context())
+    try:
+        await bot.listeners[hikari.GuildTypingEvent](
+            SimpleNamespace(
+                channel_id=11,
+                user_id=73,
+                guild_id=42,
+                member=SimpleNamespace(id=73, is_bot=False),
+            )
+        )
+        await bot.listeners[hikari.GuildTypingEvent](
+            SimpleNamespace(
+                channel_id="11",
+                user_id=99,
+                guild_id=42,
+                member=SimpleNamespace(id=99, is_bot=True),
+            )
+        )
+    finally:
+        await adapter.stop()
+
+
+async def test_reaction_payload_reaches_rest_and_ingests_reaction_adds(gateway):
+    import hikari
+    from medre.core.events.canonical import NativeRef
+
+    bot, _ = gateway
+    ctx = context()
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(ctx)
+    try:
+        result = RenderingResult(
+            "source",
+            "discord_bridge",
+            "11",
+            {"reaction": "\U0001f44d", "reaction_target": "18446744073709551615"},
+        )
+        handoff = await adapter.deliver(result)
+        # The reaction attaches to its target in place: it reports no
+        # native message identity of its own.
+        assert handoff.native_message_id is None
+        assert handoff.native_channel_id == "11"
+        bot.rest.add_reaction.assert_awaited_once_with(
+            11, 18446744073709551615, "\U0001f44d"
+        )
+
+        # A custom emoji mention reaches the REST boundary as Discord's
+        # name:id form, not the raw angle-bracket token.
+        await adapter.deliver(
+            RenderingResult(
+                "source",
+                "discord_bridge",
+                "11",
+                {
+                    "reaction": "<a:shake:999>",
+                    "reaction_target": "18446744073709551615",
+                },
+            )
+        )
+        bot.rest.add_reaction.assert_awaited_with(
+            11, 18446744073709551615, "shake", emoji_id=999
+        )
+        bot.rest.add_reaction.reset_mock()
+
+        # A vanished target refuses permanently before any submission, and
+        # the raised error — never the SDK fixture — carries no raw body.
+        vanished = hikari.NotFoundError("http://loopback", {}, b"gone-secret")
+        bot.rest.add_reaction.side_effect = vanished
+        with pytest.raises(AdapterPermanentError, match="no longer exists") as error:
+            await adapter.deliver(result)
+        assert "gone-secret" not in f"{error.value.__class__.__name__}: {error.value}"
+        assert error.value.__suppress_context__
+        assert "gone-secret" not in "".join(traceback.format_exception(error.value))
+
+        # A 403 is terminal too: the wire refused the reaction outright.
+        refused = hikari.ForbiddenError("http://loopback", {}, b"forbidden-secret")
+        bot.rest.add_reaction.side_effect = refused
+        with pytest.raises(
+            AdapterPermanentError, match="rejected the reaction"
+        ) as error:
+            await adapter.deliver(result)
+        assert (
+            "forbidden-secret" not in f"{error.value.__class__.__name__}: {error.value}"
+        )
+        assert error.value.__suppress_context__
+        assert "forbidden-secret" not in "".join(
+            traceback.format_exception(error.value)
+        )
+
+        bot.rest.add_reaction.side_effect = None
+        listen = bot.listeners[hikari.GuildReactionAddEvent]
+        await listen(
+            SimpleNamespace(
+                channel_id=11,
+                message_id=51,
+                user_id=73,
+                guild_id=42,
+                member=None,
+                emoji_name="\U0001f44d",
+                emoji_id=None,
+                is_animated=False,
+                is_burst=False,
+            )
+        )
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        event = ctx.admit_inbound.await_args.args[0]
+        assert event.event_kind == "message.reacted"
+        assert event.event_id.startswith("discord:discord_bridge:11:51:react:")
+        assert event.payload == {"key": "\U0001f44d"}
+        relation = event.relations[0]
+        assert relation.relation_type == "reaction"
+        assert relation.key == "\U0001f44d"
+        assert relation.target_native_ref == NativeRef("discord_bridge", "11", "51")
+        assert relation.target_event_id is None
+
+        # Deterministic identity: the same reaction maps to the same event.
+        again = SimpleNamespace(
+            channel_id=11,
+            message_id=51,
+            user_id=73,
+            guild_id=42,
+            member=None,
+            emoji_name="\U0001f44d",
+            emoji_id=None,
+            is_animated=False,
+            is_burst=False,
+        )
+        await listen(again)
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        # Redelivery maps onto the same deterministic id, so core's durable
+        # admission — not this admission mock — collapses it.
+        assert ctx.admit_inbound.await_args.args[0].event_id == event.event_id
+
+        # A custom emoji maps to its full token; members carry display names.
+        await listen(
+            SimpleNamespace(
+                channel_id=11,
+                message_id=52,
+                user_id=74,
+                guild_id=42,
+                member=SimpleNamespace(display_name="River", is_bot=False),
+                emoji_name="shake",
+                emoji_id=999,
+                is_animated=True,
+                is_burst=False,
+            )
+        )
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        event = ctx.admit_inbound.await_args.args[0]
+        assert event.payload == {"key": "<a:shake:999>"}
+        assert event.metadata.native.data["discord"]["author_name"] == "River"
+
+        # The relay bot's own reactions, other bots' reactions, and foreign
+        # channels stay silent.
+        await listen(
+            SimpleNamespace(
+                channel_id=11,
+                message_id=53,
+                user_id=99,
+                guild_id=42,
+                member=None,
+                emoji_name="\U0001f44d",
+                emoji_id=None,
+                is_animated=False,
+                is_burst=False,
+            )
+        )
+        await listen(
+            SimpleNamespace(
+                channel_id=11,
+                message_id=53,
+                user_id=77,
+                guild_id=42,
+                member=SimpleNamespace(display_name="Otherbot", is_bot=True),
+                emoji_name="\U0001f44d",
+                emoji_id=None,
+                is_animated=False,
+                is_burst=False,
+            )
+        )
+        await listen(
+            SimpleNamespace(
+                channel_id=12,
+                message_id=53,
+                user_id=73,
+                guild_id=42,
+                member=None,
+                emoji_name="\U0001f44d",
+                emoji_id=None,
+                is_animated=False,
+                is_burst=False,
+            )
+        )
+        # Drain the queue before counting: a regressed enqueue is asynchronous
+        # and can land after the listens return.
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        assert ctx.admit_inbound.await_count == 3
+    finally:
+        await adapter.stop()
+
+
+async def test_mutation_payloads_reach_rest_and_ingest_updates_deletes(gateway):
+    import hikari
+    from hikari import undefined
+    from medre.core.events.canonical import NativeRef
+
+    from medre.adapters.discord.session import DeleteRefused
+
+    bot, _ = gateway
+    ctx = context()
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(ctx)
+    try:
+        edited = await adapter.deliver(
+            RenderingResult(
+                "source",
+                "discord_bridge",
+                "11",
+                {"text": "Replacement body", "edit": "18446744073709551615"},
+            )
+        )
+        # An edit replaces its target in place: it reports no new native
+        # message identity.
+        assert edited.native_message_id is None
+        assert edited.native_channel_id == "11"
+        bot.rest.edit_message.assert_awaited_once_with(
+            11, 18446744073709551615, "Replacement body"
+        )
+
+        deleted = await adapter.deliver(
+            RenderingResult(
+                "source", "discord_bridge", "11", {"delete": "18446744073709551615"}
+            )
+        )
+        assert deleted.native_message_id is None
+        bot.rest.delete_message.assert_awaited_once_with(11, 18446744073709551615)
+
+        # An already-deleted message already holds the desired end state:
+        # Discord's Unknown Message code establishes the absent target.
+        bot.rest.delete_message.side_effect = hikari.NotFoundError(
+            "http://loopback",
+            {},
+            b'{"code": 10008, "message": "Unknown Message"}',
+            message="Unknown Message",
+            code=10008,
+        )
+        settled = await adapter.deliver(
+            RenderingResult("source", "discord_bridge", "11", {"delete": "51"})
+        )
+        assert settled.native_message_id is None
+        bot.rest.delete_message.side_effect = None
+
+        # A vanished edit target refuses permanently, and the raw SDK
+        # refusal never reaches the traceback: the cause is dropped, like
+        # every sibling REST refusal.
+        bot.rest.edit_message.side_effect = hikari.NotFoundError(
+            "http://loopback", {}, b"gone"
+        )
+        with pytest.raises(AdapterPermanentError, match="no longer exists") as error:
+            await adapter.deliver(
+                RenderingResult(
+                    "source",
+                    "discord_bridge",
+                    "11",
+                    {"text": "Replacement body", "edit": "51"},
+                )
+            )
+        assert error.value.__suppress_context__
+        assert "gone" not in "".join(traceback.format_exception(error.value))
+        bot.rest.edit_message.side_effect = None
+
+        edit_calls = bot.rest.edit_message.await_count
+        delete_calls = bot.rest.delete_message.await_count
+        for payload in (
+            {"text": "b", "edit": "12x"},
+            {"edit": "5"},
+            {"text": "   ", "edit": "5"},
+            {"text": "b", "edit": "5", "delete": "5"},
+            {"edit": "5", "reaction_target": "6"},
+            {"text": "b", "edit": "5", "mentions_reply": False},
+            {"delete": "5", "reply_must_exist": False},
+            {"delete": "5", "text": "carry-on prose"},
+            {"edit": "5", "reaction": "\U0001f44d", "reaction_target": "5"},
+        ):
+            with pytest.raises(AdapterPermanentError):
+                await adapter.deliver(
+                    RenderingResult("source", "discord_bridge", "11", payload)
+                )
+        assert bot.rest.edit_message.await_count == edit_calls
+        assert bot.rest.delete_message.await_count == delete_calls
+
+        # Inbound content edits map to canonical edited events. The edit
+        # instant must postdate the adapter start: core's shared gate drops
+        # events predating startup as backlog.
+        edited_at = (datetime.now(UTC) + timedelta(minutes=5)).replace(microsecond=0)
+        update = SimpleNamespace(
+            channel_id=11,
+            message_id=51,
+            guild_id=42,
+            is_bot=False,
+            is_webhook=False,
+            content="Edited body",
+            author=SimpleNamespace(id=73, display_name="Example sender"),
+            message=SimpleNamespace(
+                timestamp=datetime.now(UTC),
+                edited_timestamp=edited_at,
+                member=None,
+                author=SimpleNamespace(id=73, display_name="Example sender"),
+                content="Edited body",
+            ),
+        )
+        await bot.listeners[hikari.GuildMessageUpdateEvent](update)
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        event = ctx.admit_inbound.await_args.args[0]
+        assert event.event_kind == "message.edited"
+        # The identity binds the supplied instant and the exact replacement
+        # body through a digest scoped to the event's own prefix.
+        identity_prefix = f"discord:discord_bridge:11:51:edit:{edited_at.isoformat()}"
+        identity_digest = hashlib.sha256(
+            identity_prefix.encode("utf-8") + b"\x00" + b"Edited body"
+        ).hexdigest()[:32]
+        assert event.event_id == f"{identity_prefix}:{identity_digest}"
+        assert event.payload == {"text": "Edited body"}
+        assert event.relations[0].relation_type == "edit"
+        assert event.relations[0].target_native_ref == NativeRef(
+            "discord_bridge", "11", "51"
+        )
+
+        # Non-content updates, partial payloads, other bots' edits, and the
+        # relay bot's own edits stay silent.
+        silent_count = ctx.admit_inbound.await_count
+        for silent in (
+            SimpleNamespace(
+                channel_id=11,
+                message_id=51,
+                guild_id=42,
+                is_bot=False,
+                is_webhook=False,
+                content="Edited body",
+                author=update.author,
+                message=SimpleNamespace(
+                    timestamp=datetime.now(UTC),
+                    edited_timestamp=None,
+                    member=None,
+                    author=update.message.author,
+                    content="Edited body",
+                ),
+            ),
+            SimpleNamespace(
+                channel_id=11,
+                message_id=51,
+                guild_id=42,
+                is_bot=False,
+                is_webhook=False,
+                content="Edited body",
+                author=update.author,
+                message=SimpleNamespace(
+                    timestamp=datetime.now(UTC),
+                    edited_timestamp=update.message.edited_timestamp,
+                    member=None,
+                    author=SimpleNamespace(id=99, display_name="Relay"),
+                    content="Edited body",
+                ),
+            ),
+            SimpleNamespace(
+                channel_id=11,
+                message_id=51,
+                guild_id=42,
+                is_bot=False,
+                is_webhook=False,
+                content=None,
+                author=update.author,
+                message=SimpleNamespace(
+                    timestamp=update.message.timestamp,
+                    edited_timestamp=update.message.edited_timestamp,
+                    member=None,
+                    author=update.message.author,
+                    content=None,
+                ),
+            ),
+            # Partial updates deserialize absent fields as hikari's
+            # UNDEFINED; they carry no edit instant or author and stay
+            # silent instead of raising inside the listener.
+            SimpleNamespace(
+                channel_id=11,
+                message_id=51,
+                guild_id=42,
+                is_bot=False,
+                is_webhook=False,
+                content="Partial body",
+                author=undefined.UNDEFINED,
+                message=SimpleNamespace(
+                    timestamp=datetime.now(UTC),
+                    edited_timestamp=undefined.UNDEFINED,
+                    member=undefined.UNDEFINED,
+                    author=undefined.UNDEFINED,
+                    content="Partial body",
+                ),
+            ),
+            SimpleNamespace(
+                channel_id=11,
+                message_id=51,
+                guild_id=42,
+                is_bot=True,
+                is_webhook=False,
+                content="Bot body",
+                author=SimpleNamespace(id=77, display_name="Otherbot"),
+                message=SimpleNamespace(
+                    timestamp=datetime.now(UTC),
+                    edited_timestamp=datetime(2026, 12, 19, 13, 0, tzinfo=UTC),
+                    member=None,
+                    author=SimpleNamespace(id=77, display_name="Otherbot"),
+                    content="Bot body",
+                ),
+            ),
+            SimpleNamespace(
+                channel_id=11,
+                message_id=51,
+                guild_id=42,
+                is_bot=False,
+                is_webhook=True,
+                content="Webhook body",
+                author=SimpleNamespace(id=78, display_name="Hook"),
+                message=SimpleNamespace(
+                    timestamp=datetime.now(UTC),
+                    edited_timestamp=datetime(2026, 12, 19, 13, 0, tzinfo=UTC),
+                    member=None,
+                    author=SimpleNamespace(id=78, display_name="Hook"),
+                    content="Webhook body",
+                ),
+            ),
+        ):
+            await bot.listeners[hikari.GuildMessageUpdateEvent](silent)
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        assert ctx.admit_inbound.await_count == silent_count
+
+        # Inbound deletes map to canonical deleted events with a stable id.
+        await bot.listeners[hikari.GuildMessageDeleteEvent](
+            SimpleNamespace(channel_id=11, message_id=52, guild_id=42)
+        )
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        deleted_event = ctx.admit_inbound.await_args.args[0]
+        assert deleted_event.event_kind == "message.deleted"
+        assert deleted_event.event_id == "discord:discord_bridge:11:52:delete"
+        assert deleted_event.payload == {}
+        assert deleted_event.relations[0].relation_type == "delete"
+        assert deleted_event.relations[0].target_native_ref == NativeRef(
+            "discord_bridge", "11", "52"
+        )
+
+        # A delete the relay performed itself is an echo, not a new event.
+        await adapter.deliver(
+            RenderingResult("source", "discord_bridge", "11", {"delete": "53"})
+        )
+        bot.rest.delete_message.reset_mock()
+        await bot.listeners[hikari.GuildMessageDeleteEvent](
+            SimpleNamespace(channel_id=11, message_id=53, guild_id=42)
+        )
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        assert ctx.admit_inbound.await_args.args[0].event_id == (deleted_event.event_id)
+
+        # The echo is remembered before the REST call: a MESSAGE_DELETE that
+        # lands before the delete response is still the relay's own echo.
+        echo_count = ctx.admit_inbound.await_count
+
+        async def echo_first(channel, message_id):
+            await bot.listeners[hikari.GuildMessageDeleteEvent](
+                SimpleNamespace(channel_id=11, message_id=54, guild_id=42)
+            )
+
+        bot.rest.delete_message.side_effect = echo_first
+        await adapter.deliver(
+            RenderingResult("source", "discord_bridge", "11", {"delete": "54"})
+        )
+        bot.rest.delete_message.side_effect = None
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        assert ctx.admit_inbound.await_count == echo_count
+
+        # A delete Discord refuses removes nothing, so the echo slot is
+        # released: a later delete of that message by another actor is
+        # admitted as a canonical deleted event.
+        bot.rest.delete_message.side_effect = hikari.ForbiddenError(
+            "http://loopback", {}, b"denied"
+        )
+        with pytest.raises(DeleteRefused, match="rejected the delete") as error:
+            await adapter.deliver(
+                RenderingResult("source", "discord_bridge", "11", {"delete": "55"})
+            )
+        # The raw SDK refusal never reaches the traceback: the cause is
+        # dropped, so core's failure logging cannot echo the wire body.
+        assert error.value.__suppress_context__
+        assert error.value.__cause__ is None
+        assert "denied" not in "".join(traceback.format_exception(error.value))
+        bot.rest.delete_message.side_effect = None
+        await bot.listeners[hikari.GuildMessageDeleteEvent](
+            SimpleNamespace(channel_id=11, message_id=55, guild_id=42)
+        )
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        assert ctx.admit_inbound.await_args.args[0].event_id == (
+            "discord:discord_bridge:11:55:delete"
+        )
+        refused_count = ctx.admit_inbound.await_count
+
+        # Unknown delete acceptance keeps the echo suppressed: if Discord
+        # performed the delete, its echo is the relay's own.
+        bot.rest.delete_message.side_effect = TimeoutError("example-secret")
+        with pytest.raises(
+            AdapterPermanentError, match="acceptance is unknown"
+        ) as error:
+            await adapter.deliver(
+                RenderingResult("source", "discord_bridge", "11", {"delete": "56"})
+            )
+        assert "example-secret" not in str(error.value)
+        assert error.value.__suppress_context__
+        assert "example-secret" not in "".join(traceback.format_exception(error.value))
+        bot.rest.delete_message.side_effect = None
+        await bot.listeners[hikari.GuildMessageDeleteEvent](
+            SimpleNamespace(channel_id=11, message_id=56, guild_id=42)
+        )
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        assert ctx.admit_inbound.await_count == refused_count
+    finally:
+        await adapter.stop()
+
+
+async def test_delete_reservation_releases_only_for_own_definite_failures(gateway):
+    import hikari
+    from hikari.internal import routes as hikari_routes
+
+    from medre.adapters.discord.session import DeleteNotSubmitted, DeleteRefused
+
+    bot, _ = gateway
+    ctx = context()
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(ctx)
+    try:
+        listen = bot.listeners[hikari.GuildMessageDeleteEvent]
+
+        async def drain():
+            async with asyncio.timeout(1):
+                await adapter._queue.join()
+
+        def deleted_event(message_id):
+            return ctx.admit_inbound.await_args.args[0]
+
+        # A preflight disconnection submitted nothing, so this attempt's
+        # reservation is released: a later foreign delete must be admitted.
+        bot.shards[0].is_connected = False
+        with pytest.raises(DeleteNotSubmitted, match="disconnected") as error:
+            await adapter.deliver(
+                RenderingResult("source", "discord_bridge", "11", {"delete": "58"})
+            )
+        assert error.value.retry_after_seconds is None
+        assert error.value.transient is True
+        bot.shards[0].is_connected = True
+        await listen(SimpleNamespace(channel_id=11, message_id=58, guild_id=42))
+        await drain()
+        assert deleted_event(58).event_id == "discord:discord_bridge:11:58:delete"
+
+        # A definitive rate-limit refusal carries the retry hint and also
+        # releases the reservation.
+        route = hikari_routes.Route("DELETE", "/channels/{channel}/messages/{message}")
+        bot.rest.delete_message.side_effect = hikari.RateLimitTooLongError(
+            route=hikari_routes.CompiledRoute("0", route, "/channels/11/messages/60"),
+            is_global=False,
+            retry_after=30.0,
+            max_retry_after=30.0,
+            reset_at=0.0,
+            limit=1,
+            period=1.0,
+        )
+        with pytest.raises(DeleteNotSubmitted, match="retry delay") as error:
+            await adapter.deliver(
+                RenderingResult("source", "discord_bridge", "11", {"delete": "60"})
+            )
+        assert error.value.retry_after_seconds == 30
+        bot.rest.delete_message.side_effect = None
+        await listen(SimpleNamespace(channel_id=11, message_id=60, guild_id=42))
+        await drain()
+        assert deleted_event(60).event_id == "discord:discord_bridge:11:60:delete"
+
+        # A foreign delete that lands before the refusal is swallowed by the
+        # pre-remembered mark — the documented echo-before-response loss
+        # window — while the refusal releases this attempt's reservation,
+        # so the same message admits again afterwards.
+        swallowed = ctx.admit_inbound.await_count
+
+        async def echo_then_refuse(channel, message_id):
+            await listen(SimpleNamespace(channel_id=11, message_id=57, guild_id=42))
+            raise hikari.ForbiddenError("http://loopback", {}, b"denied")
+
+        bot.rest.delete_message.side_effect = echo_then_refuse
+        with pytest.raises(DeleteRefused, match="rejected the delete"):
+            await adapter.deliver(
+                RenderingResult("source", "discord_bridge", "11", {"delete": "57"})
+            )
+        bot.rest.delete_message.side_effect = None
+        await drain()
+        assert ctx.admit_inbound.await_count == swallowed
+        await listen(SimpleNamespace(channel_id=11, message_id=57, guild_id=42))
+        await drain()
+        assert deleted_event(57).event_id == "discord:discord_bridge:11:57:delete"
+
+        # A failed delete of an already-marked target leaves the earlier
+        # reservation alone: the release covers this attempt's own mark,
+        # never a concurrent operation's.
+        await adapter.deliver(
+            RenderingResult("source", "discord_bridge", "11", {"delete": "61"})
+        )
+        bot.rest.delete_message.side_effect = hikari.ForbiddenError(
+            "http://loopback", {}, b"denied"
+        )
+        with pytest.raises(DeleteRefused, match="rejected the delete"):
+            await adapter.deliver(
+                RenderingResult("source", "discord_bridge", "11", {"delete": "61"})
+            )
+        bot.rest.delete_message.side_effect = None
+        retained = ctx.admit_inbound.await_count
+        await listen(SimpleNamespace(channel_id=11, message_id=61, guild_id=42))
+        await drain()
+        assert ctx.admit_inbound.await_count == retained
+
+        # An already-absent target that this attempt marked admits the other
+        # actor's delete: Unknown Message proves the relay did not perform
+        # it, so the mark releases and the Gateway echo becomes a canonical
+        # deleted event.
+        unknown_message = hikari.NotFoundError(
+            "http://loopback",
+            {},
+            b'{"code": 10008, "message": "Unknown Message"}',
+            message="Unknown Message",
+            code=10008,
+        )
+        bot.rest.delete_message.side_effect = unknown_message
+        await adapter.deliver(
+            RenderingResult("source", "discord_bridge", "11", {"delete": "59"})
+        )
+        bot.rest.delete_message.side_effect = None
+        await listen(SimpleNamespace(channel_id=11, message_id=59, guild_id=42))
+        await drain()
+        assert ctx.admit_inbound.await_args.args[0].event_id == (
+            "discord:discord_bridge:11:59:delete"
+        )
+
+        # An Unknown Message answer under an earlier mark keeps that mark:
+        # the earlier attempt's own echo still needs suppression.
+        await adapter.deliver(
+            RenderingResult("source", "discord_bridge", "11", {"delete": "61"})
+        )
+        bot.rest.delete_message.side_effect = unknown_message
+        await adapter.deliver(
+            RenderingResult("source", "discord_bridge", "11", {"delete": "61"})
+        )
+        bot.rest.delete_message.side_effect = None
+        retained = ctx.admit_inbound.await_count
+        await listen(SimpleNamespace(channel_id=11, message_id=61, guild_id=42))
+        await drain()
+        assert ctx.admit_inbound.await_count == retained
+
+        # A 404 that is not Unknown Message — Unknown Channel, code 10003 —
+        # refuses the delete without claiming an absent target, and the
+        # release admits whatever echo follows.
+        bot.rest.delete_message.side_effect = hikari.NotFoundError(
+            "http://loopback",
+            {},
+            b'{"code": 10003, "message": "Unknown Channel"}',
+            message="Unknown Channel",
+            code=10003,
+        )
+        with pytest.raises(DeleteRefused, match="rejected the delete"):
+            await adapter.deliver(
+                RenderingResult("source", "discord_bridge", "11", {"delete": "62"})
+            )
+        bot.rest.delete_message.side_effect = None
+        await listen(SimpleNamespace(channel_id=11, message_id=62, guild_id=42))
+        await drain()
+        assert ctx.admit_inbound.await_args.args[0].event_id == (
+            "discord:discord_bridge:11:62:delete"
+        )
+    finally:
+        await adapter.stop()
+
+
+async def test_concurrent_delete_attempts_do_not_clear_each_others_reservations(
+    gateway,
+):
+    import hikari
+
+    bot, _ = gateway
+    ctx = context()
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(ctx)
+    try:
+        listen = bot.listeners[hikari.GuildMessageDeleteEvent]
+
+        async def drain():
+            async with asyncio.timeout(1):
+                await adapter._queue.join()
+
+        unknown_message = hikari.NotFoundError(
+            "http://loopback",
+            {},
+            b'{"code": 10008, "message": "Unknown Message"}',
+            message="Unknown Message",
+            code=10008,
+        )
+        second_held = asyncio.Event()
+        arrivals = 0
+
+        async def racing_delete(channel, message_id):
+            # The attempt that reaches the REST boundary first waits until
+            # the concurrent attempt holds its own claim, then answers
+            # Unknown Message while the second attempt's delete succeeds.
+            nonlocal arrivals
+            arrivals += 1
+            if arrivals == 1:
+                await asyncio.wait_for(second_held.wait(), 1)
+                raise unknown_message
+            second_held.set()
+            return None
+
+        bot.rest.delete_message.side_effect = racing_delete
+        outcomes = await asyncio.gather(
+            adapter.deliver(
+                RenderingResult("source", "discord_bridge", "11", {"delete": "63"})
+            ),
+            adapter.deliver(
+                RenderingResult("source", "discord_bridge", "11", {"delete": "63"})
+            ),
+        )
+        bot.rest.delete_message.side_effect = None
+        assert outcomes[0].native_message_id is None
+        assert outcomes[1].native_message_id is None
+
+        # The Unknown Message answer releases the failing attempt's own
+        # claim only: the successful attempt's claim still suppresses the
+        # echo of the delete it performed, so the event never enters the
+        # route as a foreign deletion.
+        suppressed = ctx.admit_inbound.await_count
+        await listen(SimpleNamespace(channel_id=11, message_id=63, guild_id=42))
+        await drain()
+        assert ctx.admit_inbound.await_count == suppressed
+    finally:
+        await adapter.stop()
+
+
+async def test_hikari_rest_rate_limit_records_reach_diagnostics_sanitized(
+    gateway, caplog
+):
+    import logging
+
+    from medre.adapters.discord.session import _RestLogSanitizer
+
+    bot, _ = gateway
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(context())
+    try:
+        rest_logger = logging.getLogger("hikari.rest")
+        assert any(isinstance(f, _RestLogSanitizer) for f in rest_logger.filters)
+        with caplog.at_level(logging.WARNING, logger="hikari.rest"):
+            rest_logger.warning(
+                "rate limited on a %s sub bucket on bucket %s (reason: '%s'). "
+                "You should consider lowering the number of requests you make to "
+                "'%s'. Backing off and retrying request...",
+                "route",
+                "bucket-hash",
+                "example-secret",
+                "/channels/11/messages/51",
+            )
+            rest_logger.warning(
+                "Connection error (%s), backing off for %.2fs and retrying. "
+                "Retries remaining: %s",
+                "ClientConnectionError",
+                1.0,
+                2,
+            )
+        text = caplog.text
+        # The rate-limit record's raw response text is rewritten to the
+        # operational fact; unrelated REST records keep their shape.
+        assert "example-secret" not in text
+        assert "rate limited a REST request" in text
+        assert "ClientConnectionError" in text
+    finally:
+        await adapter.stop()
+
+
+async def test_loopback_rest_run_carries_no_payload_records(gateway, caplog):
+    import logging
+
+    import hikari
+    from aiohttp import web
+    from hikari.impl import config as hikari_config
+    from hikari.impl import entity_factory as hikari_entity_factory
+    from hikari.impl import rest as hikari_rest_impl
+    from hikari.internal import ux as hikari_ux
+
+    from medre.adapters.discord.session import _RestLogSanitizer
+
+    bot, _ = gateway
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(context())
+    client = None
+    runner = web.AppRunner(web.Application())
+    try:
+        rest_logger = logging.getLogger("hikari.rest")
+        assert any(isinstance(f, _RestLogSanitizer) for f in rest_logger.filters)
+
+        async def refuse(request):
+            assert await request.json() == {
+                "content": "example-secret-body",
+                "allowed_mentions": {"parse": []},
+            }
+            return web.json_response(
+                {
+                    "retry_after": 86400.0,
+                    "global": False,
+                    "message": "example-secret-body",
+                },
+                status=429,
+            )
+
+        runner.app.router.add_route("*", "/{tail:.*}", refuse)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = runner.addresses[0][1]
+
+        # A real REST client over loopback exercises the actual HTTP
+        # logging path: the edit body rides the TRACE request record and
+        # Discord's 429 message rides the TRACE response record and the
+        # rate-limit warning.
+        client = hikari_rest_impl.RESTClientImpl(
+            cache=None,
+            entity_factory=hikari_entity_factory.EntityFactoryImpl(app=None),
+            executor=None,
+            http_settings=hikari_config.HTTPSettings(),
+            proxy_settings=hikari_config.ProxySettings(),
+            token="example-secret-token",
+            token_type="Bot",
+            rest_url=f"http://127.0.0.1:{port}",
+        )
+        client.start()
+        with caplog.at_level(hikari_ux.TRACE, logger="hikari.rest"):
+            with pytest.raises(hikari.RateLimitTooLongError):
+                await client.edit_message(
+                    11, 18446744073709551615, "example-secret-body"
+                )
+        text = caplog.text
+        # The payload-bearing TRACE records are dropped and the rate-limit
+        # warning is rewritten to the operational fact: no Discord payload
+        # text reaches diagnostics.
+        assert "example-secret-body" not in text
+        assert "rate limited a REST request" in text
+    finally:
+        if client is not None and client.is_alive:
+            await client.close()
+        await runner.cleanup()
+        await adapter.stop()
+
+
+async def test_delete_echo_memory_evicts_its_oldest_reservations(gateway):
+    import hikari
+
+    from medre.adapters.discord.adapter import _RELAY_DELETE_MEMORY
+
+    bot, _ = gateway
+    ctx = context()
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(ctx)
+    try:
+        listen = bot.listeners[hikari.GuildMessageDeleteEvent]
+        base = 10_000
+        for offset in range(_RELAY_DELETE_MEMORY + 4):
+            await adapter.deliver(
+                RenderingResult(
+                    "source",
+                    "discord_bridge",
+                    "11",
+                    {"delete": str(base + offset)},
+                )
+            )
+        assert len(adapter._relay_deleted) == _RELAY_DELETE_MEMORY
+
+        # The oldest reservations were evicted: their foreign deletes admit.
+        await listen(SimpleNamespace(channel_id=11, message_id=base, guild_id=42))
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        assert ctx.admit_inbound.await_args.args[0].event_id == (
+            f"discord:discord_bridge:11:{base}:delete"
+        )
+
+        # The newest reservation survives eviction: its echo stays suppressed.
+        retained = ctx.admit_inbound.await_count
+        await listen(
+            SimpleNamespace(
+                channel_id=11,
+                message_id=base + _RELAY_DELETE_MEMORY + 3,
+                guild_id=42,
+            )
+        )
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        assert ctx.admit_inbound.await_count == retained
+    finally:
+        await adapter.stop()
+
+
+async def test_edit_retry_refusal_keeps_acceptance_unknown(gateway, monkeypatch):
+    import hikari
+
+    bot, _ = gateway
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(context())
+    try:
+        monkeypatch.setattr("medre.adapters.discord.session.REST_RETRY_DELAY", 0.0)
+        result = RenderingResult(
+            "source",
+            "discord_bridge",
+            "11",
+            {"text": "Replacement body", "edit": "18446744073709551615"},
+        )
+        # A definite refusal on the first attempt stays terminal.
+        bot.rest.edit_message.side_effect = hikari.ForbiddenError(
+            "http://loopback", {}, b"denied"
+        )
+        with pytest.raises(AdapterPermanentError, match="rejected the edit"):
+            await adapter.deliver(result)
+        assert bot.rest.edit_message.await_count == 1
+
+        # A retryable failure followed by a definite refusal leaves the
+        # first submission's outcome unknown: the raw refusal re-raises into
+        # the unknown-acceptance mapping instead of claiming a rejection.
+        bot.rest.edit_message.side_effect = [
+            hikari.InternalServerError("http://loopback", 500, {}, b"boom"),
+            hikari.ForbiddenError("http://loopback", {}, b"denied"),
+        ]
+        with pytest.raises(AdapterPermanentError, match="acceptance is unknown"):
+            await adapter.deliver(result)
+        assert bot.rest.edit_message.await_count == 3
+
+        # A 404 on the retry leaves the outcome unknown too: the target's
+        # absence proves nothing about a request that may already have
+        # applied, so it joins the unknown-acceptance mapping. A 404 on the
+        # first attempt stays the terminal missing-target refusal.
+        gone = hikari.NotFoundError(
+            "http://loopback",
+            {},
+            b'{"code": 10008, "message": "Unknown Message"}',
+            message="Unknown Message",
+            code=10008,
+        )
+        bot.rest.edit_message.side_effect = [
+            hikari.InternalServerError("http://loopback", 500, {}, b"boom"),
+            gone,
+        ]
+        with pytest.raises(AdapterPermanentError, match="acceptance is unknown"):
+            await adapter.deliver(result)
+        assert bot.rest.edit_message.await_count == 5
+        bot.rest.edit_message.side_effect = gone
+        with pytest.raises(AdapterPermanentError, match="no longer exists"):
+            await adapter.deliver(result)
+        assert bot.rest.edit_message.await_count == 6
+    finally:
+        await adapter.stop()
+
+
+async def test_same_target_edits_serialize_their_rest_attempts(gateway, monkeypatch):
+    import hikari
+
+    bot, _ = gateway
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(context())
+    try:
+        monkeypatch.setattr("medre.adapters.discord.session.REST_RETRY_DELAY", 0.05)
+        sequence: list[str] = []
+
+        async def edit_rest(channel, message_id, text):
+            sequence.append(f"begin:{text}")
+            if text == "A" and sequence.count("begin:A") == 1:
+                raise hikari.InternalServerError("http://loopback", 500, {}, b"boom")
+            sequence.append(f"ok:{text}")
+
+        bot.rest.edit_message.side_effect = edit_rest
+        results = (
+            RenderingResult(
+                "source",
+                "discord_bridge",
+                "11",
+                {"text": "A", "edit": "18446744073709551615"},
+            ),
+            RenderingResult(
+                "source",
+                "discord_bridge",
+                "11",
+                {"text": "B", "edit": "18446744073709551615"},
+            ),
+        )
+        await asyncio.gather(*(adapter.deliver(result) for result in results))
+        # The second edit's REST call waits out the first edit's whole retry
+        # cycle: no attempt of B interleaves between A's two attempts.
+        assert sequence == ["begin:A", "begin:A", "ok:A", "begin:B", "ok:B"]
+        # The waiter-counted gate entry pruned itself once both edits left.
+        assert adapter._edit_gates == {}
+    finally:
+        await adapter.stop()
+
+
+async def test_edit_identity_and_stale_boundary(gateway):
+    import hikari
+
+    bot, _ = gateway
+    ctx = context()
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(ctx)
+    try:
+        listen = bot.listeners[hikari.GuildMessageUpdateEvent]
+
+        def update_for(edited_at, text="Edited body"):
+            return SimpleNamespace(
+                channel_id=11,
+                message_id=51,
+                guild_id=42,
+                is_bot=False,
+                is_webhook=False,
+                content=text,
+                author=SimpleNamespace(id=73, display_name="Example sender"),
+                message=SimpleNamespace(
+                    timestamp=datetime.now(UTC),
+                    edited_timestamp=edited_at,
+                    member=None,
+                    author=SimpleNamespace(id=73, display_name="Example sender"),
+                    content=text,
+                ),
+            )
+
+        async def drain():
+            async with asyncio.timeout(1):
+                await adapter._queue.join()
+
+        instant = (datetime.now(UTC) + timedelta(minutes=5)).replace(microsecond=0)
+        # Equivalent offset spellings of one instant decode to one identity:
+        # the instant, not its spelling, is the key. Each spelling is its
+        # own admission, so the comparison cannot pass on a dropped update.
+        spellings = ctx.admit_inbound.await_count
+        await listen(update_for(instant.astimezone(UTC)))
+        await drain()
+        identity = ctx.admit_inbound.await_args.args[0].event_id
+        offset = timezone(timedelta(hours=1))
+        await listen(update_for(instant.astimezone(offset)))
+        await drain()
+        assert ctx.admit_inbound.await_count == spellings + 2
+        assert ctx.admit_inbound.await_args.args[0].event_id == identity
+
+        # A distinct instant is a distinct identity even for the same body.
+        await listen(update_for(instant + timedelta(seconds=1)))
+        await drain()
+        assert ctx.admit_inbound.await_args.args[0].event_id != identity
+
+        # The stale boundary drops events predating the adapter's start
+        # bucket but admits one inside it: a live edit within the startup
+        # instant is not backlog.
+        start = adapter._start_time
+        granularity = adapter._event_timestamp_granularity_us
+        bucket_start = start.replace(
+            microsecond=(start.microsecond // granularity) * granularity
+        )
+        before_bucket = ctx.admit_inbound.await_count
+        await listen(update_for(bucket_start))
+        await drain()
+        # The bucket-start update admits on its own: a dropped event cannot
+        # pass on the earlier edit's admission or its recorded count.
+        assert ctx.admit_inbound.await_count == before_bucket + 1
+        admitted = ctx.admit_inbound.await_count
+        assert ctx.admit_inbound.await_args.args[0].event_kind == "message.edited"
+        await listen(update_for(bucket_start - timedelta(milliseconds=1)))
+        await drain()
+        assert ctx.admit_inbound.await_count == admitted
+    finally:
+        await adapter.stop()
+
+
+async def test_native_operation_wire_shapes_over_loopback(monkeypatch):
+    """Edits, deletes, reactions, and typing pulse hit their REST routes
+    with the exact wire shapes Discord defines."""
+    import json
+    import sys
+    import zlib
+    from base64 import b64encode
+    from importlib import import_module
+
+    import hikari
+    from aiohttp import web
+
+    bot_id = "123456789012345678"
+    token = f"{b64encode(bot_id.encode()).decode()}.fixture.fixture"
+    edits = []
+    deletes = []
+    typing_pulses = []
+    reactions = []
+
+    def user(user_id, *, bot=False):
+        return {
+            "id": user_id,
+            "username": "fixture",
+            "discriminator": "0",
+            "avatar": None,
+            "bot": bot,
+            "mfa_enabled": False,
+            "flags": 0,
+        }
+
+    def message(message_id):
+        return {
+            "id": message_id,
+            "channel_id": "11",
+            "guild_id": "4",
+            "author": user(bot_id, bot=True),
+            "content": "Replacement body",
+            "timestamp": datetime.now(UTC).isoformat(),
+            "edited_timestamp": datetime.now(UTC).isoformat(),
+            "tts": False,
+            "pinned": False,
+            "type": 0,
+            "flags": 0,
+            "attachments": [],
+            "embeds": [],
+            "mention_everyone": False,
+        }
+
+    async def gateway_settings(request):
+        host = request.host
+        return web.json_response(
+            {
+                "url": f"ws://{host}/gateway",
+                "shards": 1,
+                "session_start_limit": {
+                    "total": 10,
+                    "remaining": 10,
+                    "reset_after": 1000,
+                    "max_concurrency": 1,
+                },
+            }
+        )
+
+    async def fetch_channel(request):
+        return web.json_response(
+            {
+                "id": "11",
+                "type": 0,
+                "guild_id": "4",
+                "name": "fixture",
+                "permission_overwrites": [],
+                "topic": None,
+                "position": 0,
+            }
+        )
+
+    async def edit_message(request):
+        assert request.headers["Authorization"] == f"Bot {token}"
+        assert request.match_info["message"] == "18446744073709551615"
+        edits.append(await request.json())
+        return web.json_response(message("18446744073709551615"))
+
+    async def delete_message(request):
+        assert request.match_info["message"] == "18446744073709551615"
+        deletes.append(request.rel_url.raw_path)
+        return web.Response(status=204)
+
+    async def trigger_typing(request):
+        typing_pulses.append(request.rel_url.raw_path)
+        return web.Response(status=204)
+
+    async def add_reaction(request):
+        reactions.append(request.rel_url.raw_path)
+        return web.Response(status=204)
+
+    def encode_for(compression):
+        if compression == "zlib-stream":
+            compressor = zlib.compressobj()
+
+            def deflate(raw):
+                return compressor.compress(raw) + compressor.flush(zlib.Z_SYNC_FLUSH)
+
+            return deflate
+        assert compression == "zstd-stream"
+        module_name = (
+            "compression.zstd" if sys.version_info >= (3, 14) else "backports.zstd"
+        )
+        compressor = import_module(module_name).ZstdCompressor()
+        return lambda raw: compressor.compress(raw, compressor.FLUSH_BLOCK)
+
+    async def websocket(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        encode = encode_for(request.query["compress"])
+
+        async def push(payload):
+            await ws.send_bytes(encode(json.dumps(payload).encode()))
+
+        await push({"op": 10, "d": {"heartbeat_interval": 30_000}})
+        while True:
+            frame = await ws.receive()
+            hello = json.loads(frame.data)
+            if hello["op"] != 1:
+                break
+            await push({"op": 11, "d": None})
+        await push(
+            {
+                "op": 0,
+                "t": "READY",
+                "s": 1,
+                "d": {
+                    "v": 10,
+                    "resume_gateway_url": f"ws://{request.host}/gateway",
+                    "session_id": "fixture-session",
+                    "user": user(bot_id, bot=True),
+                    "guilds": [],
+                    "application": {"id": bot_id, "flags": 0},
+                },
+            }
+        )
+        async for frame in ws:
+            if json.loads(frame.data)["op"] == 1:
+                await push({"op": 11, "d": None})
+        return ws
+
+    server = web.Application()
+    server.router.add_get("/gateway/bot", gateway_settings)
+    server.router.add_get("/channels/{channel}", fetch_channel)
+    server.router.add_patch("/channels/{channel}/messages/{message}", edit_message)
+    server.router.add_delete("/channels/{channel}/messages/{message}", delete_message)
+    server.router.add_post("/channels/{channel}/typing", trigger_typing)
+    server.router.add_put(
+        "/channels/{channel}/messages/{message}/reactions/{emoji}/@me", add_reaction
+    )
+    server.router.add_get("/gateway", websocket)
+    runner = web.AppRunner(server, shutdown_timeout=1)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        port = runner.addresses[0][1]
+        gateway_bot = hikari.GatewayBot
+
+        def loopback_gateway(token, **kwargs):
+            return gateway_bot(token, rest_url=f"http://127.0.0.1:{port}", **kwargs)
+
+        monkeypatch.setattr(hikari, "GatewayBot", loopback_gateway)
+        adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), token))
+        await adapter.start(context())
+        try:
+            from medre.core.contracts.typing import TypingTarget, TypingUpdate
+
+            edited = await adapter.deliver(
+                RenderingResult(
+                    "source",
+                    "discord_bridge",
+                    "11",
+                    {"text": "Replacement body", "edit": "18446744073709551615"},
+                )
+            )
+            # In-place edits keep the target's native identity.
+            assert edited.native_message_id is None
+            # The bot-wide no-mention policy rides the edit exactly as it
+            # rides a create.
+            assert edits == [
+                {"content": "Replacement body", "allowed_mentions": {"parse": []}}
+            ]
+
+            deleted = await adapter.deliver(
+                RenderingResult(
+                    "source", "discord_bridge", "11", {"delete": "18446744073709551615"}
+                )
+            )
+            assert deleted.native_message_id is None
+            assert deletes == ["/channels/11/messages/18446744073709551615"]
+
+            await adapter.deliver(
+                RenderingResult(
+                    "source",
+                    "discord_bridge",
+                    "11",
+                    {
+                        "reaction": "\U0001f44d",
+                        "reaction_target": "18446744073709551615",
+                    },
+                )
+            )
+            # A custom emoji mention is sent as Discord's name:id key; the
+            # REST route carries it percent-encoded, never with brackets.
+            await adapter.deliver(
+                RenderingResult(
+                    "source",
+                    "discord_bridge",
+                    "11",
+                    {
+                        "reaction": "<a:shake:999>",
+                        "reaction_target": "18446744073709551615",
+                    },
+                )
+            )
+            assert reactions == [
+                "/channels/11/messages/18446744073709551615/reactions/"
+                "%F0%9F%91%8D/@me",
+                "/channels/11/messages/18446744073709551615/reactions/" "shake:999/@me",
+            ]
+
+            await adapter.send_typing(
+                TypingUpdate(TypingTarget("discord_bridge", "11"), 10)
+            )
+            assert typing_pulses == ["/channels/11/typing"]
+        finally:
+            await adapter.stop()
+    finally:
+        await runner.cleanup()

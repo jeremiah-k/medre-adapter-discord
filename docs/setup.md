@@ -9,8 +9,10 @@ are indexed in
 
 1. Create an app and bot in the [Discord Developer Portal](https://discord.com/developers/applications).
    Enable **Message Content Intent** on the Bot page. Include the bot scope when
-   installing it to the server and grant **View Channel**, **Send Messages**, and
-   **Read Message History** only in the text channels it should bridge.
+   installing it to the server and grant **View Channel**, **Send Messages**,
+   **Add Reactions**, and **Read Message History** only in the text channels it
+   should bridge. Without Add Reactions, a native reaction cannot be attached
+   and the route reports a permanent Discord refusal instead.
 2. Enable Discord's Developer Mode and copy the channel ID. Use a regular server
    text channel. Each channel belongs in `channel_allowlist` as a quoted ID.
 3. Install MEDRE and the Discord adapter. With
@@ -89,8 +91,10 @@ Send a text message in each direction using human accounts. Send a message
 from a second Discord channel where the bot can read and confirm it stays
 there.
 
-The bot ignores bot and webhook messages. Direct messages, threads and forum
-posts are outside the route's scope.
+Human members' text messages, content edits, and reaction additions in the
+allowed channels feed the relay. The bot ignores bot and webhook accounts:
+their messages, edits, reactions, and typing never enter the route. Direct
+messages, threads and forum posts are outside the route's scope.
 
 Gateway resume can redeliver a message. MEDRE deduplicates it by native
 channel and message ID.
@@ -100,6 +104,28 @@ bounds the ingress queue and counts messages dropped at ingress.
 
 Discord deduplicates the send nonce for a limited time. If MEDRE reports
 unknown send acceptance, check the destination before replaying the message.
+
+Deletes the relay performs are remembered in a bounded cache of the 256
+most recent message IDs, so Discord's own echo of those deletes never
+enters the route as a foreign deletion. A delete Discord did not apply
+— disconnected before submission, a rate-limit refusal, or an outright
+refusal — releases the cache entry again; uncertain deletes keep it.
+The memory is not persisted: a foreign deletion arriving after eviction
+or a restart is admitted normally, and a foreign deletion of the same
+message that arrives while the relay's own delete request is still
+unanswered is suppressed as an echo.
+
+An edit is identified by its edit instant and its exact replacement
+body, so redelivered identical edits collapse and distinct bodies
+become distinct events. When upgrading a deployment across this change,
+run one clean handover: stop the old adapter's intake, drain its
+durable work, then start a single fresh Gateway session with a
+synchronized clock and no overlapping consumers or raw update replay.
+Stored history stays untouched and keeps its stored IDs; a fresh decode
+of a pre-upgrade Gateway update can admit one more entry per distinct
+new ID, and repeats dedupe. An A→B→A sequence inside one edit instant
+still collapses onto the last body: Discord provides no transition
+identity that could separate the edits.
 
 ## Optional: a worked Matrix example
 

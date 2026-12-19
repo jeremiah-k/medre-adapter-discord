@@ -37,6 +37,14 @@ class DiscordConfig:
     (``[{origin_code}] {sender}/{origin_label}: ``), an explicit empty
     string disables attribution, and any other string is a strict custom
     template prepended to outbound text.
+
+    Referential policy: a reply or reaction whose raw native reference
+    matches this adapter and the destination channel exactly renders
+    natively even without a core binding fact — Discord declares
+    default-allow for raw referential targets, and there is deliberately
+    no configuration knob to narrow it. Negative or out-of-scope bindings
+    still refuse to prose. Mutations (edits and deletes) are outside this
+    policy: they always require a ``bound_owned`` target fact.
     """
 
     adapter_id: str
