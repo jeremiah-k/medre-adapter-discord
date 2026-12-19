@@ -48,6 +48,11 @@ _RELAY_DELETE_MEMORY = 256
 # lifetime; it expires without a release message.
 TYPING_PULSE_SECONDS = 10.0
 
+# Reaction removals are remembered so a member re-adding the same emoji mints
+# a new event identity while a replayed addition collapses onto the original;
+# the memory is bounded and not persisted, like the delete memory.
+_REACTION_EPOCH_MEMORY = 256
+
 # A native relation target is a positive Discord snowflake; anything else is a
 # malformed payload, not a guessable reference.
 _SNOWFLAKE = re.compile(r"[1-9][0-9]{0,19}")
@@ -361,6 +366,7 @@ class DiscordAdapter(AdapterContract):
         # be that request's echo, so it waits for the claims to settle
         # instead of being discarded outright.
         self._held_deletes: dict[str, tuple[str, str, datetime]] = {}
+        self._reaction_epochs: dict[tuple[str, str, str, str], int] = {}
         self._edit_gates: dict[tuple[int, str], _EditGate] = {}
 
     async def start(self, ctx: AdapterContext) -> None:
@@ -383,6 +389,7 @@ class DiscordAdapter(AdapterContract):
                 ctx.logger,
                 on_typing=self._on_typing,
                 on_reaction=self._on_reaction,
+                on_reaction_removed=self._on_reaction_removed,
                 on_edit=self._on_edit,
                 on_delete=self._on_delete,
             )
@@ -568,6 +575,23 @@ class DiscordAdapter(AdapterContract):
         )
         self._admit(event)
 
+    @staticmethod
+    def _reaction_epoch_token(token: str) -> str:
+        # MESSAGE_REACTION_REMOVE omits the animated flag, so removal keys
+        # normalize the animation marker away and pair with any addition of
+        # the same emoji.
+        return token[2:] if token.startswith("<a:") else token
+
+    def _on_reaction_removed(
+        self, channel: str, message_id: str, user_id: str, token: str
+    ) -> None:
+        """Record one removal as the next same-emoji addition's new identity."""
+        key = (channel, message_id, user_id, self._reaction_epoch_token(token))
+        count = self._reaction_epochs.pop(key, 0)
+        self._reaction_epochs[key] = count + 1
+        while len(self._reaction_epochs) > _REACTION_EPOCH_MEMORY:
+            del self._reaction_epochs[next(iter(self._reaction_epochs))]
+
     def _on_reaction(
         self,
         channel: str,
@@ -580,6 +604,9 @@ class DiscordAdapter(AdapterContract):
         """Map one native reaction add onto its canonical reacted event."""
         if not self._accepting or self.ctx is None:
             return
+        epoch = self._reaction_epochs.get(
+            (channel, message_id, user_id, self._reaction_epoch_token(key)), 0
+        )
         event = reaction_event(
             self.adapter_id,
             channel=channel,
@@ -589,6 +616,7 @@ class DiscordAdapter(AdapterContract):
             guild_id=guild_id,
             author_id=user_id,
             author_name=author_name,
+            epoch=epoch,
         )
         self._admit(event)
 

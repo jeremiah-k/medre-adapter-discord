@@ -2182,6 +2182,71 @@ async def test_same_target_edits_serialize_their_rest_attempts(gateway, monkeypa
         await adapter.stop()
 
 
+async def test_reaction_readd_after_removal_mints_a_new_event(gateway):
+    """A re-added reaction is a new Gateway event and keeps its own identity.
+
+    The event digest names one identity per (actor, key, removals-observed)
+    state: a replayed addition collapses onto the original, but an add after
+    a remove must not — without the observed removal the second addition
+    would be dropped as a duplicate of the first.
+    """
+    import hikari
+
+    bot, _ = gateway
+    ctx = context()
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(ctx)
+    add_listener = bot.listeners[hikari.GuildReactionAddEvent]
+    remove_listener = bot.listeners[hikari.GuildReactionDeleteEvent]
+
+    def add():
+        return SimpleNamespace(
+            channel_id=11,
+            message_id=51,
+            user_id=73,
+            guild_id=42,
+            member=None,
+            emoji_name="\U0001f44d",
+            emoji_id=None,
+            is_animated=False,
+            is_burst=False,
+        )
+
+    def remove():
+        return SimpleNamespace(
+            channel_id=11,
+            message_id=51,
+            user_id=73,
+            guild_id=42,
+            emoji_name="\U0001f44d",
+            emoji_id=None,
+            is_burst=False,
+        )
+
+    async def drain():
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+
+    try:
+        await add_listener(add())
+        await drain()
+        first = ctx.admit_inbound.await_args.args[0].event_id
+        # A replay of the same addition collapses onto one identity.
+        await add_listener(add())
+        await drain()
+        assert ctx.admit_inbound.await_count == 2
+        assert ctx.admit_inbound.await_args.args[0].event_id == first
+
+        # Remove, then add again: a new Gateway event with a new identity.
+        await remove_listener(remove())
+        await add_listener(add())
+        await drain()
+        assert ctx.admit_inbound.await_count == 3
+        assert ctx.admit_inbound.await_args.args[0].event_id != first
+    finally:
+        await adapter.stop()
+
+
 async def test_edit_identity_and_stale_boundary(gateway):
     import hikari
 

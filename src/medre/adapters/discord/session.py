@@ -90,6 +90,7 @@ class DiscordSession:
         on_reaction: (
             Callable[[str, str, str, str | None, str, str], None] | None
         ) = None,
+        on_reaction_removed: Callable[[str, str, str, str], None] | None = None,
         on_edit: (
             Callable[[str, str, str, datetime, str, str, str | None], None] | None
         ) = None,
@@ -178,6 +179,35 @@ class DiscordSession:
                 return
             await on_typing(str(event.channel_id), str(event.user_id))
 
+        def removal_token(event: hikari.GuildReactionDeleteEvent) -> str | None:
+            # MESSAGE_REACTION_REMOVE omits the animated flag, so the
+            # animation marker is normalized away for identity tracking and
+            # pairs with any addition of the same emoji.
+            if event.emoji_id is None:
+                name = event.emoji_name
+                return name if isinstance(name, str) and name.strip() else None
+            name = event.emoji_name
+            if not isinstance(name, str) or not name:
+                return None
+            return f":{name}:{event.emoji_id}>"
+
+        async def on_reaction_remove(event: hikari.GuildReactionDeleteEvent) -> None:
+            # A removal is not mapped as an event; it only distinguishes a
+            # later re-addition of the same emoji from a replayed one.
+            if not self._ready or int(event.channel_id) not in self._channels:
+                return
+            if on_reaction_removed is None:
+                return
+            token = removal_token(event)
+            if token is None:
+                return
+            on_reaction_removed(
+                str(event.channel_id),
+                str(event.message_id),
+                str(event.user_id),
+                token,
+            )
+
         def reaction_token(event: hikari.GuildReactionAddEvent) -> str | None:
             # The exact Discord emoji token: a Unicode character or a custom
             # <:name:id>/<a:name:id> mention. Unknown shapes are dropped
@@ -258,6 +288,7 @@ class DiscordSession:
         self.bot.subscribe(hikari.GuildMessageCreateEvent, on_create)
         self.bot.subscribe(hikari.GuildTypingEvent, on_typing_event)
         self.bot.subscribe(hikari.GuildReactionAddEvent, on_reaction_add)
+        self.bot.subscribe(hikari.GuildReactionDeleteEvent, on_reaction_remove)
         self.bot.subscribe(hikari.GuildMessageUpdateEvent, on_update)
         self.bot.subscribe(hikari.GuildMessageDeleteEvent, on_delete_event)
 

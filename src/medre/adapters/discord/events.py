@@ -99,14 +99,18 @@ def reaction_event(
     guild_id: str,
     author_id: str,
     author_name: str | None = None,
+    epoch: int = 0,
 ) -> CanonicalEvent:
     """One reaction attached to a stored native message.
 
     Discord reactions carry no event identity of their own, so the digest of
-    (actor, key) names one deterministic event per reaction state; Gateway
-    redelivery collapses onto it instead of admitting a second event.
+    (actor, key, epoch) names one deterministic event per reaction state;
+    Gateway redelivery collapses onto it instead of admitting a second
+    event. The epoch counts the removals the relay observed for that
+    (actor, key) pair, so a member re-adding the same emoji mints a new
+    identity while a replayed addition collapses.
     """
-    digest = hashlib.sha256(f"{author_id}\0{key}".encode()).hexdigest()[:16]
+    digest = hashlib.sha256(f"{author_id}\0{key}\0{epoch}".encode()).hexdigest()[:16]
     native: dict[str, object] = {
         "schema_version": 1,
         "guild_id": guild_id,
