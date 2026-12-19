@@ -2344,6 +2344,74 @@ async def test_reaction_readd_after_removal_mints_a_new_event(gateway):
         await adapter.stop()
 
 
+async def test_reaction_epoch_survives_memory_eviction(gateway):
+    """An evicted removal count never re-issues an earlier identity.
+
+    The bounded epoch memory forgets the entries it evicts; a removal
+    re-observed after eviction must resume above every identity the pair
+    already used, or the next genuine addition collapses onto its
+    predecessor and durable ingress drops it as a replay.
+    """
+    import hikari
+
+    from medre.adapters.discord.adapter import _REACTION_EPOCH_MEMORY
+
+    bot, _ = gateway
+    ctx = context()
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(ctx)
+    add_listener = bot.listeners[hikari.GuildReactionAddEvent]
+    remove_listener = bot.listeners[hikari.GuildReactionDeleteEvent]
+
+    def add() -> SimpleNamespace:
+        return SimpleNamespace(
+            channel_id=11,
+            message_id=51,
+            user_id=73,
+            guild_id=42,
+            member=None,
+            emoji_name="\U0001f44d",
+            emoji_id=None,
+            is_animated=False,
+            is_burst=False,
+        )
+
+    def remove(*, user: int = 73, emoji_id: int | None = None) -> SimpleNamespace:
+        return SimpleNamespace(
+            channel_id=11,
+            message_id=51,
+            user_id=user,
+            guild_id=42,
+            emoji_name="\U0001f44d",
+            emoji_id=emoji_id,
+            is_burst=False,
+        )
+
+    async def drain():
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+
+    try:
+        await add_listener(add())
+        await drain()
+        await remove_listener(remove())
+        await add_listener(add())
+        await drain()
+        readded = ctx.admit_inbound.await_args.args[0].event_id
+        # Other pairs fill the memory until the tracked entry evicts.
+        for offset in range(_REACTION_EPOCH_MEMORY):
+            await remove_listener(remove(user=1000 + offset, emoji_id=offset + 1))
+        assert (11, 51, 73, "\U0001f44d") not in adapter._reaction_epochs
+        # The re-observed removal resumes above the identity already used.
+        await remove_listener(remove())
+        await add_listener(add())
+        await drain()
+        assert ctx.admit_inbound.await_count == 3
+        assert ctx.admit_inbound.await_args.args[0].event_id != readded
+    finally:
+        await adapter.stop()
+
+
 async def test_edit_identity_and_stale_boundary(gateway):
     import hikari
 

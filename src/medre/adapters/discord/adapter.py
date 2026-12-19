@@ -50,7 +50,9 @@ TYPING_PULSE_SECONDS = 10.0
 
 # Reaction removals are remembered so a member re-adding the same emoji mints
 # a new event identity while a replayed addition collapses onto the original;
-# the memory is bounded and not persisted, like the delete memory.
+# the memory is bounded and not persisted, like the delete memory. Eviction
+# folds the evicted count into a shared floor, so a removal re-observed after
+# eviction resumes above every identity the pair already used.
 _REACTION_EPOCH_MEMORY = 256
 
 # A native relation target is a positive Discord snowflake; anything else is a
@@ -381,6 +383,10 @@ class DiscordAdapter(AdapterContract):
         # instead of being discarded outright.
         self._held_deletes: dict[str, tuple[str, str, datetime]] = {}
         self._reaction_epochs: dict[tuple[str, str, str, str], int] = {}
+        # The floor every absent epoch entry reads from; eviction raises it
+        # past the evicted count so forgotten removals never re-issue an
+        # identity their pair already used.
+        self._reaction_epoch_floor = 0
         self._edit_gates: dict[tuple[int, str], _EditGate] = {}
 
     async def start(self, ctx: AdapterContext) -> None:
@@ -606,10 +612,13 @@ class DiscordAdapter(AdapterContract):
     ) -> None:
         """Record one removal as the next same-emoji addition's new identity."""
         key = (channel, message_id, user_id, self._reaction_epoch_token(token))
-        count = self._reaction_epochs.pop(key, 0)
+        count = self._reaction_epochs.pop(key, self._reaction_epoch_floor)
         self._reaction_epochs[key] = count + 1
         while len(self._reaction_epochs) > _REACTION_EPOCH_MEMORY:
-            del self._reaction_epochs[next(iter(self._reaction_epochs))]
+            oldest = next(iter(self._reaction_epochs))
+            evicted = self._reaction_epochs.pop(oldest)
+            if evicted >= self._reaction_epoch_floor:
+                self._reaction_epoch_floor = evicted + 1
 
     def _on_reaction(
         self,
@@ -624,7 +633,8 @@ class DiscordAdapter(AdapterContract):
         if not self._accepting or self.ctx is None:
             return
         epoch = self._reaction_epochs.get(
-            (channel, message_id, user_id, self._reaction_epoch_token(key)), 0
+            (channel, message_id, user_id, self._reaction_epoch_token(key)),
+            self._reaction_epoch_floor,
         )
         event = reaction_event(
             self.adapter_id,
