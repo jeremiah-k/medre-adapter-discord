@@ -399,6 +399,11 @@ class DiscordAdapter(AdapterContract):
         # Each entry holds one claim per outstanding delete attempt, so an
         # attempt's release never touches a concurrent attempt's claim.
         self._relay_deleted: dict[str, dict[object, None]] = {}
+        # The claims of delete attempts still awaiting their outcome, kept
+        # apart from the bounded memory: only settled reservations evict,
+        # so a slow request's held notice cannot be discarded while its
+        # outcome is still owed.
+        self._pending_deletes: set[object] = set()
         # At most one held notification per remembered target: a Gateway
         # delete that arrives while the relay's own request is pending may
         # be that request's echo, so it waits for the claims to settle
@@ -495,10 +500,24 @@ class DiscordAdapter(AdapterContract):
         else:
             claims[claim] = None
             self._relay_deleted[message_id] = claims
-        while len(self._relay_deleted) > _RELAY_DELETE_MEMORY:
-            evicted = next(iter(self._relay_deleted))
-            del self._relay_deleted[evicted]
-            self._held_deletes.pop(evicted, None)
+        self._pending_deletes.add(claim)
+        # Only settled reservations evict: a pending claim's target stays
+        # outside the bounded memory's reach, so its held notice is never
+        # discarded while its outcome is still owed. Pending targets may
+        # hold the memory past its cap until their outcomes settle.
+        overflowing = len(self._relay_deleted) - _RELAY_DELETE_MEMORY
+        if overflowing > 0:
+            settled = [
+                target
+                for target, held in self._relay_deleted.items()
+                if not any(pending in self._pending_deletes for pending in held)
+            ]
+            for target in settled[:overflowing]:
+                del self._relay_deleted[target]
+                # The evicted target holds no pending claim: its held notice
+                # was the echo of a performed delete, and discarding it is
+                # the suppression that claim promised.
+                self._held_deletes.pop(target, None)
 
     def _forget_relay_delete(self, message_id: str, claim: object) -> None:
         """Drop one attempt's claim; the entry survives any other claim.
@@ -508,6 +527,7 @@ class DiscordAdapter(AdapterContract):
         that releases a claim proves the relay's request placed nothing
         that landed and the notice was a foreign deletion.
         """
+        self._pending_deletes.discard(claim)
         claims = self._relay_deleted.get(message_id)
         if claims is not None:
             claims.pop(claim, None)
@@ -516,6 +536,17 @@ class DiscordAdapter(AdapterContract):
                 notice = self._held_deletes.pop(message_id, None)
                 if notice is not None:
                     self._admit_held_delete(message_id, notice)
+
+    def _settle_relay_delete(self, claim: object) -> None:
+        """End one attempt's pending marker; the claim itself survives.
+
+        Outcomes that release a claim prove the request placed nothing
+        that landed. Every other outcome — success, unknown acceptance,
+        timeout, cancellation — keeps its claim for echo suppression, and
+        only the pending marker ends: no further outcome is owed, so the
+        target may evict again like any settled reservation.
+        """
+        self._pending_deletes.discard(claim)
 
     def _admit_held_delete(
         self, message_id: str, notice: tuple[str, str, datetime]
@@ -886,6 +917,11 @@ class DiscordAdapter(AdapterContract):
                 except (DeleteNotSubmitted, DeleteRefused):
                     self._forget_relay_delete(operation.target, claim)
                     raise
+                finally:
+                    # The attempt's outcome is known, or no outcome will
+                    # come; the pending marker ends either way, so the
+                    # target may evict again like any settled reservation.
+                    self._settle_relay_delete(claim)
                 if not performed:
                     self._forget_relay_delete(operation.target, claim)
                 native_id = None

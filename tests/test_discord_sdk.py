@@ -827,7 +827,7 @@ async def test_second_delete_claim_refreshes_the_target_eviction_position(gatewa
         )
         assert len(adapter._relay_deleted) == _RELAY_DELETE_MEMORY
         assert len(adapter._relay_deleted[target]) == 2
-        assert base not in adapter._relay_deleted
+        assert str(base) not in adapter._relay_deleted
 
         listen = bot.listeners[hikari.GuildMessageDeleteEvent]
         retained = ctx.admit_inbound.await_count
@@ -2124,6 +2124,86 @@ async def test_successful_delete_keeps_its_held_echo_suppressed(gateway):
         async with asyncio.timeout(1):
             await adapter._queue.join()
         assert ctx.admit_inbound.await_count == 0
+    finally:
+        release.set()
+        if delivering is not None and not delivering.done():
+            delivering.cancel()
+            await asyncio.gather(delivering, return_exceptions=True)
+        await adapter.stop()
+
+
+async def test_pending_delete_reservations_survive_memory_flood(gateway):
+    """A pending claim and its held notice stay outside eviction's reach.
+
+    The bounded delete memory evicts settled reservations only: a slow
+    relay delete whose target's notice arrived while the request was in
+    flight keeps its claim and its notice through eviction pressure, so
+    the outcome that settles it unapplied still admits the moderator's
+    deletion instead of losing it.
+    """
+    import hikari
+    from medre.core.contracts import AdapterSendError
+
+    from medre.adapters.discord.adapter import _RELAY_DELETE_MEMORY
+    from medre.adapters.discord.session import DeleteNotSubmitted
+
+    bot, _ = gateway
+    ctx = context()
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(ctx)
+    listen = bot.listeners[hikari.GuildMessageDeleteEvent]
+    release = asyncio.Event()
+
+    async def delete_for(channel, message_id):
+        if str(message_id) == "99":
+            await release.wait()
+            raise DeleteNotSubmitted("Discord Gateway is disconnected")
+        return True
+
+    adapter._session.delete_message = AsyncMock(side_effect=delete_for)
+    delivering: asyncio.Task[object] | None = None
+    try:
+        delivering = asyncio.create_task(
+            adapter.deliver(
+                RenderingResult("source", "discord_bridge", "11", {"delete": "99"})
+            )
+        )
+        async with asyncio.timeout(1):
+            while True:
+                if "99" in adapter._relay_deleted:
+                    break
+                await asyncio.sleep(0)
+        # The moderator's delete arrives while the relay's request is
+        # pending: it is held as a possible echo, not admitted.
+        await listen(SimpleNamespace(channel_id=11, message_id=99, guild_id=42))
+        assert "99" in adapter._held_deletes
+
+        # Settled reservations flood the memory: the pending target and its
+        # held notice survive every eviction, at the oldest settled
+        # reservation's expense.
+        base = 10_000
+        for offset in range(_RELAY_DELETE_MEMORY):
+            await adapter.deliver(
+                RenderingResult(
+                    "source", "discord_bridge", "11", {"delete": str(base + offset)}
+                )
+            )
+        assert "99" in adapter._relay_deleted
+        assert "99" in adapter._held_deletes
+        assert len(adapter._relay_deleted) == _RELAY_DELETE_MEMORY
+        assert str(base) not in adapter._relay_deleted
+        held = ctx.admit_inbound.await_count
+
+        # The request settles without applying; the held notice admits.
+        release.set()
+        with pytest.raises(AdapterSendError):
+            await asyncio.wait_for(delivering, 1)
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        assert ctx.admit_inbound.await_count == held + 1
+        assert ctx.admit_inbound.await_args.args[0].event_id == (
+            "discord:discord_bridge:11:99:delete"
+        )
     finally:
         release.set()
         if delivering is not None and not delivering.done():
