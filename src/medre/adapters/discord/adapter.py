@@ -410,7 +410,15 @@ class DiscordAdapter(AdapterContract):
             self._dropped += 1
 
     def _remember_relay_delete(self, message_id: str, claim: object) -> None:
-        self._relay_deleted.setdefault(message_id, {})[claim] = None
+        # A second claim refreshes the target's eviction position without
+        # dropping its first claim, so the newest reservation survives the
+        # bounded memory and its echo suppression is never evicted early.
+        claims = self._relay_deleted.pop(message_id, None)
+        if claims is None:
+            self._relay_deleted[message_id] = {claim: None}
+        else:
+            claims[claim] = None
+            self._relay_deleted[message_id] = claims
         while len(self._relay_deleted) > _RELAY_DELETE_MEMORY:
             del self._relay_deleted[next(iter(self._relay_deleted))]
 

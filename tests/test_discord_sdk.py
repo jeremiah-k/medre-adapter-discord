@@ -770,6 +770,70 @@ async def test_cancelled_gate_wait_keeps_an_edit_retryable(gateway):
         await adapter.stop()
 
 
+async def test_second_delete_claim_refreshes_the_target_eviction_position(gateway):
+    """A re-claimed target keeps its place among the most recent reservations.
+
+    The bounded delete memory evicts by first-insertion order; a second
+    attempt claiming an already-remembered target must refresh that
+    position or the next distinct delete evicts both claims and the
+    target's own echo is admitted as a foreign deletion.
+    """
+    import hikari
+
+    bot, _ = gateway
+    ctx = context()
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(ctx)
+    try:
+        from medre.adapters.discord.adapter import _RELAY_DELETE_MEMORY
+
+        target = "18446744073709551615"
+        await adapter.deliver(
+            RenderingResult("source", "discord_bridge", "11", {"delete": target})
+        )
+
+        # Fill the memory to exactly its cap: the pending target now sits
+        # oldest in eviction order.
+        base = 10_000
+        for offset in range(_RELAY_DELETE_MEMORY - 1):
+            await adapter.deliver(
+                RenderingResult(
+                    "source",
+                    "discord_bridge",
+                    "11",
+                    {"delete": str(base + offset)},
+                )
+            )
+        assert len(adapter._relay_deleted) == _RELAY_DELETE_MEMORY
+        # A second attempt claims the pending target; the refresh moves it
+        # newest in eviction order without dropping its first claim.
+        await adapter.deliver(
+            RenderingResult("source", "discord_bridge", "11", {"delete": target})
+        )
+        assert len(adapter._relay_deleted[target]) == 2
+
+        # The next distinct delete evicts the oldest reservation in the
+        # re-claimed target's place, and the target's own echo stays
+        # suppressed under both surviving claims.
+        await adapter.deliver(
+            RenderingResult("source", "discord_bridge", "11", {"delete": str(base - 1)})
+        )
+        assert len(adapter._relay_deleted) == _RELAY_DELETE_MEMORY
+        assert len(adapter._relay_deleted[target]) == 2
+        assert base not in adapter._relay_deleted
+
+        listen = bot.listeners[hikari.GuildMessageDeleteEvent]
+        retained = ctx.admit_inbound.await_count
+        await listen(
+            SimpleNamespace(channel_id=11, message_id=int(target), guild_id=42)
+        )
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        assert ctx.admit_inbound.await_count == retained
+    finally:
+        await adapter.stop()
+
+
 async def test_edit_gate_waiter_rejudges_availability_after_stop(gateway):
     """A gate waiter that resumes after stop refuses instead of dereferencing.
 
