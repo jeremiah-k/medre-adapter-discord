@@ -341,11 +341,14 @@ class DiscordRenderer:
         was_truncated = truncated_chars or truncated_bytes
         # A body-less edit payload would replace the target's body with a
         # prose fragment, so refuse while any retained prose still covers
-        # everything past the prefix.
+        # everything past the prefix — or while the surviving fragment past
+        # the prefix and retained prose is whitespace only: the length check
+        # alone would still pass a payload whose body space survived
+        # truncation and blank out the target's body.
         prose_room = len(rendered_prefix) + (
             (len(relation_prose) + 1) if relation_prose else 0
         )
-        if has_body and len(text) <= prose_room:
+        if has_body and (len(text) <= prose_room or not text[prose_room:].strip()):
             raise ValueError("Discord text budget leaves no room for the message body")
 
         content: dict[str, object] = {}

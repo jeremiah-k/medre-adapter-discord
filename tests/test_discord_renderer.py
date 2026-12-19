@@ -604,6 +604,30 @@ async def test_edit_budget_leaving_no_room_for_the_body_is_refused(renderer):
         )
 
 
+async def test_edit_budget_leaving_only_whitespace_body_is_refused(renderer):
+    # A budget that truncates the body to a single blank would pass the
+    # length check and still blank the target's body out, because the
+    # attribution prefix keeps the payload nonblank: with the 12-character
+    # prefix, a body of " Hello" and a 13-character limit, exactly one body
+    # space survives truncation. The surviving body fragment itself must
+    # hold a non-whitespace character, and a body whose first character
+    # survives still renders.
+    edit_fact = RelationTargetFact(
+        status="bound_owned",
+        adapter=TARGET,
+        native_channel_id=CHANNEL,
+        native_message_id="111",
+    )
+    event = mutation("edit", text=" Hello", fact=edit_fact)
+    with pytest.raises(ValueError, match="no room for the message body"):
+        await render(renderer, event, target_channel=CHANNEL, max_text_chars=13)
+    result = await render(
+        renderer, edit_with_reply(), target_channel=CHANNEL, max_text_chars=14
+    )
+    assert result.payload["text"] == "[MA] River: He"
+    assert result.payload["edit"] == "111"
+
+
 async def test_bodyless_edit_carrying_only_reply_prose_is_refused(renderer):
     # An edited event with no replacement body renders its reply context as
     # prose only; sending it would replace the target's body with that
