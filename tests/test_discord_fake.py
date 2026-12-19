@@ -189,10 +189,26 @@ async def test_durable_admission_creates_the_edit_without_a_native_ref(tmp_path)
         assert created.created is True
         assert created.event_id == edited.event_id
 
-        claim = replace_event(edited, source_native_ref=ref)
+        claim = replace_event(
+            edited,
+            source_native_ref=ref,
+            event_id=("discord:discord_bridge:11:51:edit:claim-with-fresh-identity"),
+        )
         # Production derives the persisted ref from the event itself, so the
-        # claim carries its own record with the message's identity triple.
-        claim_ref = replace_event(message_ref, event_id=claim.event_id)
+        # claim carries its own record. The attempted edit's event id and
+        # the ref row id are fresh, so the (adapter, channel, message)
+        # triple is the only collision: the collapse below can only come
+        # from native-identity deduplication, not either primary key.
+        claim_ref = NativeMessageRef(
+            id=f"nref-claim-{uuid.uuid4()}",
+            event_id=claim.event_id,
+            adapter=ref.adapter,
+            native_channel_id=ref.native_channel_id,
+            native_message_id=ref.native_message_id,
+            native_thread_id=ref.native_thread_id,
+            native_relation_id=None,
+            direction="inbound",
+        )
         collapsed = await store.admit_ingress(claim, claim_ref, "live")
         assert collapsed.created is False
         assert collapsed.event_id == message.event_id
