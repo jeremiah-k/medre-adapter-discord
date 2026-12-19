@@ -95,7 +95,7 @@ from medre.core.rendering.text_helpers import (
     truncate_text_bytes,
 )
 
-from .adapter import is_discord_emoji_token
+from .adapter import is_discord_emoji_token, snowflake_target
 
 if TYPE_CHECKING:
     from .config import DiscordConfig
@@ -189,7 +189,16 @@ class DiscordRenderer:
                 edit_target = destination_native_message_id(
                     edits[0], target_adapter, ctx.target_channel, require_fact=True
                 )
-                if edit_target is not None and _mutation_fact_bound_owned(edits[0]):
+                if (
+                    # The resolver scopes by adapter and channel but returns
+                    # the stored reference verbatim, so only a positive
+                    # Discord snowflake selects the native form; anything
+                    # else keeps the readable prose instead of a payload the
+                    # delivery gate would permanently refuse.
+                    edit_target is not None
+                    and snowflake_target(edit_target) is not None
+                    and _mutation_fact_bound_owned(edits[0])
+                ):
                     native_edit = (edits[0], edit_target)
             elif (
                 len(deletes) == 1
@@ -199,7 +208,11 @@ class DiscordRenderer:
                 delete_target = destination_native_message_id(
                     deletes[0], target_adapter, ctx.target_channel, require_fact=True
                 )
-                if delete_target is not None and _mutation_fact_bound_owned(deletes[0]):
+                if (
+                    delete_target is not None
+                    and snowflake_target(delete_target) is not None
+                    and _mutation_fact_bound_owned(deletes[0])
+                ):
                     native_delete = (deletes[0], delete_target)
         # Under direct delivery one reply relation may resolve to a
         # destination-scoped native message ID; everything else keeps the
@@ -238,7 +251,13 @@ class DiscordRenderer:
                 reaction_target = destination_native_message_id(
                     relation, target_adapter, ctx.target_channel
                 )
-                if reaction_target is not None:
+                # The same deliverability demand as the mutations: a
+                # resolved target outside the snowflake shape keeps the
+                # prose form.
+                if (
+                    reaction_target is not None
+                    and snowflake_target(reaction_target) is not None
+                ):
                     native_reaction = (relation, reaction_target, key)
         represented = (
             *(

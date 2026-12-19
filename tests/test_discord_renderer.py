@@ -341,6 +341,39 @@ async def test_unresolved_reaction_keeps_readable_prose(renderer, event):
     assert result.fallback_applied == "relation_reaction"
 
 
+@pytest.mark.parametrize(
+    "kind",
+    ["edit", "delete"],
+)
+async def test_non_snowflake_mutation_target_keeps_readable_prose(renderer, kind):
+    # The destination resolver returns a stored reference verbatim, so a
+    # bound target outside the snowflake shape cannot select the native
+    # mutation: the relation keeps readable prose instead of a payload the
+    # delivery gate would permanently refuse.
+    event = mutation(
+        kind,
+        fact=RelationTargetFact(
+            status="bound_owned",
+            adapter=TARGET,
+            native_channel_id=CHANNEL,
+            native_message_id="not-a-snowflake",
+        ),
+    )
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert set(result.payload) == {"text"}
+    assert result.fallback_applied == f"relation_{kind}"
+
+
+async def test_non_snowflake_reaction_target_keeps_readable_prose(renderer):
+    # The same deliverability demand applies to the reaction target: a raw
+    # reference resolving to a non-snowflake id keeps the prose form.
+    event = reaction(ref=NativeRef(TARGET, CHANNEL, "not-a-snowflake"))
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert set(result.payload) == {"text"}
+    assert "reacted \U0001f44d to" in result.payload["text"]
+    assert result.fallback_applied == "relation_reaction"
+
+
 async def test_fallback_strategy_never_emits_the_native_reaction(renderer):
     event = reaction(ref=NativeRef(TARGET, CHANNEL, "111"))
     result = await render(
