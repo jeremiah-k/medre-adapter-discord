@@ -666,9 +666,15 @@ class DiscordAdapter(AdapterContract):
         provenance = result.attempt_provenance
         ctx = self.ctx
         sink = ctx.report_delivery_feedback if ctx is not None else None
+        # Set only once the call may have put a request on the wire: a task
+        # cancelled before that point has not submitted anything, so core
+        # keeps the attempt reclaimable instead of sealing an
+        # unknown-acceptance verdict over a send that never left.
+        submitted = False
         try:
             if operation is None or operation.kind == "reply":
                 reply_target = operation.target if operation is not None else None
+                submitted = True
                 native_id = await self._session.send(
                     channel,
                     text,
@@ -681,6 +687,11 @@ class DiscordAdapter(AdapterContract):
                 # serialize across the whole REST call, so an older retry
                 # can never apply after a newer edit.
                 async with self._edit_target_gate(channel, operation.target):
+                    # The gate is held across the whole REST call, so only a
+                    # cancellation after acquiring it can interrupt a
+                    # submission; a task cancelled while waiting has not
+                    # called into the session and stays retryable.
+                    submitted = True
                     await self._session.edit_message(
                         channel, operation.target, text or ""
                     )
@@ -700,6 +711,7 @@ class DiscordAdapter(AdapterContract):
                 claim = object()
                 self._remember_relay_delete(operation.target, claim)
                 try:
+                    submitted = True
                     performed = await self._session.delete_message(
                         channel, operation.target
                     )
@@ -712,6 +724,7 @@ class DiscordAdapter(AdapterContract):
             else:
                 # A reaction attaches to the target in place and mints no
                 # new native message identity of its own.
+                submitted = True
                 await self._session.add_reaction(
                     channel, operation.target, operation.key or ""
                 )
@@ -719,7 +732,9 @@ class DiscordAdapter(AdapterContract):
         except asyncio.CancelledError:
             # The service may have accepted the request before cancellation.
             # Core accepts exact-attempt terminal feedback while in_progress.
-            if provenance is not None and sink is not None:
+            # A cancellation before the request left keeps the attempt
+            # reclaimable: nothing landed, so core's own recovery owns it.
+            if submitted and provenance is not None and sink is not None:
                 try:
                     async with asyncio.timeout(1.0):
                         acknowledged = await sink(

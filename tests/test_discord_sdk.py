@@ -711,6 +711,65 @@ async def test_cancelled_stop_retires_consumer_and_gateway(gateway, monkeypatch)
         await adapter.stop()
 
 
+async def test_cancelled_gate_wait_keeps_an_edit_retryable(gateway):
+    """A cancelled edit that never reached the session stays reclaimable.
+
+    Core reclaims an attempt whose delivery task dies without feedback, so
+    a cancellation while the edit waits for its target gate — before any
+    REST call exists — must not seal an unknown-acceptance verdict over a
+    submission that never left.
+    """
+    from medre.core.events.delivery import DeliveryAttemptProvenance
+
+    bot, _ = gateway
+    ctx = context()
+    ctx.report_delivery_feedback = AsyncMock(return_value="committed")
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(ctx)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def stalled(*args, **kwargs):
+        entered.set()
+        await release.wait()
+
+    bot.rest.edit_message.side_effect = stalled
+    provenance = DeliveryAttemptProvenance(
+        "source", "plan", "discord_bridge", "11", "outbox", 1, "live"
+    )
+
+    def edit_for(text):
+        return RenderingResult(
+            "source",
+            "discord_bridge",
+            "11",
+            {"text": text, "edit": "18446744073709551615"},
+            attempt_provenance=provenance,
+        )
+
+    holding = asyncio.create_task(adapter.deliver(edit_for("A")))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        waiting = asyncio.create_task(adapter.deliver(edit_for("B")))
+        async with asyncio.timeout(1):
+            while True:
+                gate = adapter._edit_gates.get((11, "18446744073709551615"))
+                if gate is not None and gate.waiters == 1:
+                    break
+                await asyncio.sleep(0)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        # No checkpoint for a call that never submitted; only the holder
+        # ever reached the REST call.
+        ctx.report_delivery_feedback.assert_not_awaited()
+        assert bot.rest.edit_message.await_count == 1
+    finally:
+        release.set()
+        await asyncio.gather(holding, return_exceptions=True)
+        await adapter.stop()
+
+
 async def test_cancelled_native_send_checkpoints_uncertainty(gateway):
     from medre.core.contracts.delivery import DeferredHandoffFailed
     from medre.core.events.delivery import DeliveryAttemptProvenance
