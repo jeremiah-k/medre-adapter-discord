@@ -1690,6 +1690,29 @@ async def test_edit_retry_refusal_keeps_acceptance_unknown(gateway, monkeypatch)
         with pytest.raises(AdapterPermanentError, match="acceptance is unknown"):
             await adapter.deliver(result)
         assert bot.rest.edit_message.await_count == 3
+
+        # A 404 on the retry leaves the outcome unknown too: the target's
+        # absence proves nothing about a request that may already have
+        # applied, so it joins the unknown-acceptance mapping. A 404 on the
+        # first attempt stays the terminal missing-target refusal.
+        gone = hikari.NotFoundError(
+            "http://loopback",
+            {},
+            b'{"code": 10008, "message": "Unknown Message"}',
+            message="Unknown Message",
+            code=10008,
+        )
+        bot.rest.edit_message.side_effect = [
+            hikari.InternalServerError("http://loopback", 500, {}, b"boom"),
+            gone,
+        ]
+        with pytest.raises(AdapterPermanentError, match="acceptance is unknown"):
+            await adapter.deliver(result)
+        assert bot.rest.edit_message.await_count == 5
+        bot.rest.edit_message.side_effect = gone
+        with pytest.raises(AdapterPermanentError, match="no longer exists"):
+            await adapter.deliver(result)
+        assert bot.rest.edit_message.await_count == 6
     finally:
         await adapter.stop()
 

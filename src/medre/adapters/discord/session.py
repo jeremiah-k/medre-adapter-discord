@@ -369,6 +369,12 @@ class DiscordSession:
                             retry_after_seconds=exc.retry_after,
                         ) from None
                     except hikari.NotFoundError:
+                        if retry:
+                            # A retry runs only after a retryable first
+                            # attempt, which may already have applied; the
+                            # target's absence proves nothing about that
+                            # submission's outcome.
+                            raise
                         raise AdapterPermanentError(
                             "Discord cannot edit a message that no longer exists"
                         ) from None
