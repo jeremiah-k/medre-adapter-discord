@@ -129,8 +129,14 @@ def custom_emoji_parts(token: str) -> tuple[str, int] | None:
 # Unicode emoji live almost entirely in the symbol categories. VS16 completes
 # text-presentation sequences, the enclosing keycap completes the ASCII-base
 # keycap emoji (1️⃣, #️⃣, *️⃣), and ZWJ joins multi-codepoint emoji; letter and
-# number code points in other scripts are text, never reaction keys.
-_EMOJI_BASE_CATEGORIES = frozenset({"So", "Sk"})
+# number code points in other scripts are text, never reaction keys. The
+# modifier-symbol category counts only as its emoji members — the skin-tone
+# and hair modifiers — never as the bare ASCII spacing symbols it also
+# carries.
+_EMOJI_BASE_CATEGORIES = frozenset({"So"})
+_EMOJI_MODIFIER_CODEPOINTS = frozenset(
+    [*range(0x1F3FB, 0x1F400), *range(0x1F9B0, 0x1F9B4)]
+)
 _EMOJI_JOINERS = frozenset({"\u200d", "\ufe0f", "\u20e3"})
 _KEYCAP_BASE = "0123456789#*"
 
@@ -161,7 +167,10 @@ def is_discord_emoji_token(key: object) -> bool:
         if char.isspace() or unicodedata.category(char) in {"Cc", "Cs", "Zl", "Zp"}:
             return False
         category = unicodedata.category(char)
-        if category in _EMOJI_BASE_CATEGORIES:
+        if (
+            category in _EMOJI_BASE_CATEGORIES
+            or ord(char) in _EMOJI_MODIFIER_CODEPOINTS
+        ):
             has_symbol = True
         elif char not in _EMOJI_JOINERS:
             return False

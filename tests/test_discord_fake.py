@@ -476,7 +476,8 @@ async def test_fake_delivers_the_native_reaction_payload_and_pins_the_flip():
         assert handoff.native_channel_id == SAMPLE_CHANNEL
         assert handoff.confirmation_level == "remote_service"
         # Keycap Unicode emoji are valid Discord reaction tokens; non-emoji
-        # script text is not.
+        # script text and bare ASCII modifier symbols are not. Skin-tone and
+        # hair modifiers keep their emoji sequences valid.
         keycap = await fake.deliver(
             RenderingResult(
                 "source",
@@ -489,9 +490,36 @@ async def test_fake_delivers_the_native_reaction_payload_and_pins_the_flip():
             )
         )
         assert keycap.native_message_id is None
+        skin = await fake.deliver(
+            RenderingResult(
+                "source",
+                "discord_bridge",
+                SAMPLE_CHANNEL,
+                {
+                    "reaction": "\U0001f44d\U0001f3fd",
+                    "reaction_target": "18446744073709551615",
+                },
+            )
+        )
+        assert skin.native_message_id is None
+        hair = await fake.deliver(
+            RenderingResult(
+                "source",
+                "discord_bridge",
+                SAMPLE_CHANNEL,
+                {
+                    "reaction": "\U0001f9b0",
+                    "reaction_target": "18446744073709551615",
+                },
+            )
+        )
+        assert hair.native_message_id is None
         for payload in (
             {"reaction": "+1", "reaction_target": "5"},
             {"reaction": "你好", "reaction_target": "5"},
+            {"reaction": "^", "reaction_target": "5"},
+            {"reaction": "`", "reaction_target": "5"},
+            {"reaction": "´", "reaction_target": "5"},
             {"reaction": "\U0001f44d", "reaction_target": "5", "text": "hi"},
             {"reaction": "\U0001f44d"},
             {"reaction_target": "5"},
