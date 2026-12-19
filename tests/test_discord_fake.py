@@ -256,8 +256,12 @@ async def test_edit_identity_splits_same_time_bodies_and_migrates_legacy_rows(
         body_a = edit_for("Body A")
         first = await store.admit_ingress(body_a, body_a.source_native_ref, "live")
         assert first.created is True
-        # Identical redelivery of the same edit collapses onto one event.
-        repeat = await store.admit_ingress(body_a, body_a.source_native_ref, "live")
+        # Identical redelivery of a fresh decode of the same edit collapses
+        # onto one event: decoder identity and storage dedupe hold together.
+        redelivery = edit_for("Body A")
+        repeat = await store.admit_ingress(
+            redelivery, redelivery.source_native_ref, "live"
+        )
         assert repeat.created is False
         assert repeat.event_id == body_a.event_id
 
@@ -277,8 +281,9 @@ async def test_edit_identity_splits_same_time_bodies_and_migrates_legacy_rows(
     store = SQLiteStorage(db_path)
     await store.initialize()
     try:
+        reopened_b = edit_for("Body B")
         redelivered = await store.admit_ingress(
-            body_b, body_b.source_native_ref, "live"
+            reopened_b, reopened_b.source_native_ref, "live"
         )
         assert redelivered.created is False
         assert redelivered.event_id == body_b.event_id
@@ -307,13 +312,17 @@ async def test_edit_identity_splits_same_time_bodies_and_migrates_legacy_rows(
     store = SQLiteStorage(legacy_db)
     await store.initialize()
     try:
-        migrated = await store.admit_ingress(body_a, body_a.source_native_ref, "live")
+        upgraded_a = edit_for("Body A")
+        migrated = await store.admit_ingress(
+            upgraded_a, upgraded_a.source_native_ref, "live"
+        )
         assert migrated.created is True
         assert migrated.event_id == body_a.event_id
         assert migrated.event_id != legacy.event_id
 
+        migrated_redelivery = edit_for("Body A")
         migrated_repeat = await store.admit_ingress(
-            body_a, body_a.source_native_ref, "live"
+            migrated_redelivery, migrated_redelivery.source_native_ref, "live"
         )
         assert migrated_repeat.created is False
         assert migrated_repeat.event_id == body_a.event_id
