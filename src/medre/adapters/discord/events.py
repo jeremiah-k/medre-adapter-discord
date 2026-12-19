@@ -2,7 +2,7 @@
 
 import hashlib
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import datetime, timezone
 
 from medre.adapters.metadata import current_namespace, versioned_namespace
 from medre.core.events.canonical import (
@@ -157,7 +157,11 @@ def edit_event(
     The edited-at instant plus the exact replacement body name the
     deterministic event identity, so Gateway redelivery of the same edit
     collapses onto one event, distinct bodies inside one instant become
-    distinct events, and identical redelivered bodies stay collapsed.
+    distinct events, and identical redelivered bodies stay collapsed. The
+    instant is normalized to UTC before hashing, so equivalent offset
+    spellings of one instant hash identically: the identity names the
+    instant, not its spelling.
+
     Without a provider transition identity, an A→B→A sequence inside one
     instant is intrinsically ambiguous and still collapses onto the last
     body. The edit mints no native ref of its own: the (adapter, channel,
@@ -165,7 +169,10 @@ def edit_event(
     event, and nothing in the Gateway can address an edit instance
     natively.
     """
-    prefix = f"discord:{adapter_id}:{channel}:{message_id}:edit:{timestamp.isoformat()}"
+    prefix = (
+        f"discord:{adapter_id}:{channel}:{message_id}:edit:"
+        f"{timestamp.astimezone(timezone.utc).isoformat()}"
+    )
     # The digest is scoped to this event's own prefix, so repeated short
     # texts never share a global fingerprint; it is not secrecy.
     digest = hashlib.sha256(

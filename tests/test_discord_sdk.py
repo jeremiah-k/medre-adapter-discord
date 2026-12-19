@@ -1932,13 +1932,17 @@ async def test_edit_identity_and_stale_boundary(gateway):
                 await adapter._queue.join()
 
         instant = (datetime.now(UTC) + timedelta(minutes=5)).replace(microsecond=0)
-        # Equivalent UTC offset spellings of one instant decode to one
-        # identity: the isoformat string, not the tzinfo object, is the key.
+        # Equivalent offset spellings of one instant decode to one identity:
+        # the instant, not its spelling, is the key. Each spelling is its
+        # own admission, so the comparison cannot pass on a dropped update.
+        spellings = ctx.admit_inbound.await_count
         await listen(update_for(instant.astimezone(UTC)))
         await drain()
         identity = ctx.admit_inbound.await_args.args[0].event_id
-        await listen(update_for(instant.astimezone(timezone(timedelta(hours=0)))))
+        offset = timezone(timedelta(hours=1))
+        await listen(update_for(instant.astimezone(offset)))
         await drain()
+        assert ctx.admit_inbound.await_count == spellings + 2
         assert ctx.admit_inbound.await_args.args[0].event_id == identity
 
         # A distinct instant is a distinct identity even for the same body.
