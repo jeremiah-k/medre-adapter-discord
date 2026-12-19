@@ -1376,6 +1376,42 @@ async def test_mutation_payloads_reach_rest_and_ingest_updates_deletes(gateway):
         await adapter.stop()
 
 
+async def test_edit_retry_refusal_keeps_acceptance_unknown(gateway, monkeypatch):
+    import hikari
+
+    bot, _ = gateway
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(context())
+    try:
+        monkeypatch.setattr("medre.adapters.discord.session.REST_RETRY_DELAY", 0.0)
+        result = RenderingResult(
+            "source",
+            "discord_bridge",
+            "11",
+            {"text": "Replacement body", "edit": "18446744073709551615"},
+        )
+        # A definite refusal on the first attempt stays terminal.
+        bot.rest.edit_message.side_effect = hikari.ForbiddenError(
+            "http://loopback", {}, b"denied"
+        )
+        with pytest.raises(AdapterPermanentError, match="rejected the edit"):
+            await adapter.deliver(result)
+        assert bot.rest.edit_message.await_count == 1
+
+        # A retryable failure followed by a definite refusal leaves the
+        # first submission's outcome unknown: the raw refusal re-raises into
+        # the unknown-acceptance mapping instead of claiming a rejection.
+        bot.rest.edit_message.side_effect = [
+            hikari.InternalServerError("http://loopback", 500, {}, b"boom"),
+            hikari.ForbiddenError("http://loopback", {}, b"denied"),
+        ]
+        with pytest.raises(AdapterPermanentError, match="acceptance is unknown"):
+            await adapter.deliver(result)
+        assert bot.rest.edit_message.await_count == 3
+    finally:
+        await adapter.stop()
+
+
 async def test_native_operation_wire_shapes_over_loopback(monkeypatch):
     """Edits, deletes, reactions, and typing pulse hit their REST routes
     with the exact wire shapes Discord defines."""

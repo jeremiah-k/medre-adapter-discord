@@ -325,7 +325,9 @@ class DiscordSession:
         """Replace a message body; edits carry no nonce, so retry is idempotent.
 
         The edit keeps the target's native identity, so nothing is returned
-        for core to persist as an outbound ref.
+        for core to persist as an outbound ref. A definite refusal on the
+        first attempt is terminal; the same refusal after a retryable first
+        attempt leaves the earlier submission's outcome unknown instead.
         """
         if not self._ready or not self.connected:
             raise AdapterSendError("Discord Gateway is disconnected")
@@ -351,6 +353,10 @@ class DiscordSession:
                             "Discord cannot edit a message that no longer exists"
                         ) from None
                     except hikari.ClientHTTPResponseError:
+                        if retry:
+                            # A retryable first attempt may already have
+                            # applied, so a refusal now proves nothing.
+                            raise
                         raise AdapterPermanentError(
                             "Discord rejected the edit"
                         ) from None
