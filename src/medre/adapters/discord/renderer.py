@@ -28,6 +28,17 @@ prefix plus text within the effective character budget (the smaller of
 the rendering context budget and the Discord bound) instead of cutting
 only the body — the prefix always counts against the budget.
 Truncation is reported in rendering metadata, never hidden.
+
+**Native replies.** Under direct delivery a single ``reply`` relation
+resolves through the core destination-scoped resolver
+(:func:`~medre.core.rendering.relations.destination_native_message_id`).
+A bound target emits ``reply`` (the destination snowflake) plus
+``reply_must_exist=False`` and ``mentions_reply=False`` in the payload —
+Discord then sends a normal message when the target has vanished, so the
+budget-checked body remains the readable content — and the relation is
+represented so no inline reply prose is duplicated. An unresolved or
+wrong-scope target keeps the readable inline quote and reports
+``fallback_applied="relation_reply"``.
 """
 
 from __future__ import annotations
@@ -42,6 +53,7 @@ from medre.core.rendering.attribution import (
     format_default_relay_prefix,
     resolve_relay_attribution,
 )
+from medre.core.rendering.relations import destination_native_message_id
 from medre.core.rendering.renderer import (
     FallbackApplied,
     RenderingContext,
@@ -49,7 +61,9 @@ from medre.core.rendering.renderer import (
 )
 from medre.core.rendering.text import TextRenderer
 from medre.core.rendering.text_helpers import (
+    compose_relation_text,
     extract_event_text,
+    extract_message_body,
     truncate_text,
     truncate_text_bytes,
 )
@@ -115,8 +129,31 @@ class DiscordRenderer:
                 f"{sorted(self._configs.keys())}"
             ) from None
 
-        text = extract_event_text(event)
         is_fallback = ctx.delivery_strategy == "fallback_text"
+
+        # Under direct delivery one reply relation may resolve to a
+        # destination-scoped native message ID; everything else keeps the
+        # composed inline relation prose.
+        replies = [rel for rel in event.relations if rel.relation_type == "reply"]
+        reply_relation = replies[0] if len(replies) == 1 else None
+        native_reply_id: str | None = None
+        if not is_fallback and reply_relation is not None and ctx.target_channel:
+            native_reply_id = destination_native_message_id(
+                reply_relation, target_adapter, ctx.target_channel
+            )
+        represented = (
+            (reply_relation,)
+            if reply_relation is not None and native_reply_id is not None
+            else ()
+        )
+        if represented:
+            text = compose_relation_text(
+                event,
+                extract_message_body(event),
+                represented=represented,
+            )
+        else:
+            text = extract_event_text(event)
 
         prefix_template = adapter_config.relay_prefix
         has_body = bool(text)
@@ -182,6 +219,10 @@ class DiscordRenderer:
             raise ValueError("Discord text budget leaves no room for the message body")
 
         content: dict[str, object] = {"text": text}
+        if native_reply_id is not None:
+            content["reply"] = native_reply_id
+            content["reply_must_exist"] = False
+            content["mentions_reply"] = False
 
         metadata: dict[str, object] = {
             "renderer": self.name,
@@ -191,7 +232,9 @@ class DiscordRenderer:
             "truncated": was_truncated,
         }
 
-        relation = event.relations[0] if event.relations else None
+        relation = next(
+            (rel for rel in event.relations if rel not in represented), None
+        )
         fallback_applied: FallbackApplied | None = None
         if is_fallback:
             fallback_applied = "strategy_fallback_text"

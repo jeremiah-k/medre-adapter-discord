@@ -2,10 +2,13 @@
 
 from collections.abc import Mapping
 from datetime import datetime
-from uuid import uuid4
 
 from medre.adapters.metadata import current_namespace, versioned_namespace
-from medre.core.events.canonical import CanonicalEvent, NativeRef
+from medre.core.events.canonical import (
+    CanonicalEvent,
+    EventRelation,
+    NativeRef,
+)
 from medre.core.events.kinds import EventKind
 from medre.core.events.metadata import EventMetadata, NativeMetadata
 
@@ -41,7 +44,22 @@ def message_event(
     guild_id: str,
     author_id: str,
     author_name: str,
+    reply_reference: tuple[str, str] | None = None,
 ) -> CanonicalEvent:
+    relations: tuple[EventRelation, ...] = ()
+    if reply_reference is not None:
+        # A typed reply link only. The canonical target stays unresolved and
+        # no destination fact is fabricated here; core binds it at planning.
+        ref_channel, ref_message = reply_reference
+        relations = (
+            EventRelation(
+                relation_type="reply",
+                target_event_id=None,
+                target_native_ref=NativeRef(adapter_id, ref_channel, ref_message),
+                key=None,
+                fallback_text=None,
+            ),
+        )
     return CanonicalEvent(
         event_id=f"discord:{adapter_id}:{channel}:{message_id}",
         event_kind=EventKind.MESSAGE_TEXT,
@@ -52,7 +70,7 @@ def message_event(
         source_channel_id=channel,
         parent_event_id=None,
         lineage=(),
-        relations=(),
+        relations=relations,
         payload={"text": text},
         metadata=EventMetadata(
             native=NativeMetadata(
@@ -70,14 +88,22 @@ def message_event(
     )
 
 
-def fake_event(adapter_id: str, text: str, timestamp: datetime) -> CanonicalEvent:
+def fake_event(
+    adapter_id: str,
+    text: str,
+    timestamp: datetime,
+    *,
+    message_id: str,
+    reply_reference: tuple[str, str] | None = None,
+) -> CanonicalEvent:
     return message_event(
         adapter_id,
         channel=SAMPLE_CHANNEL,
-        message_id=uuid4().hex,
+        message_id=message_id,
         text=text,
         timestamp=timestamp,
         guild_id="1",
         author_id="2",
         author_name="Example sender",
+        reply_reference=reply_reference,
     )

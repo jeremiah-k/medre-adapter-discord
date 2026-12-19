@@ -1,4 +1,4 @@
-"""Cross-transport sender attribution in the Discord renderer.
+"""Cross-transport sender attribution and native replies in the Discord renderer.
 
 The default (unset) ``relay_prefix`` composes
 ``[{origin_code}] {sender}/{origin_label}: `` from projected source data,
@@ -7,6 +7,12 @@ origin code names the ORIGIN transport. Same-transport and unknown-origin
 sources render the untagged sender; an explicit empty ``relay_prefix``
 disables attribution; any other string is a strict custom template. The
 Discord character budget bounds prefix plus text, never the prefix alone.
+
+A reply relation under direct delivery resolves through the core
+destination-scoped resolver; a bound target emits the native reply payload
+(``reply``/``reply_must_exist``/``mentions_reply``) without duplicating the
+inline reply prose, while unresolved or wrong-scope targets keep the
+readable inline quote under ``relation_reply``.
 """
 
 from __future__ import annotations
@@ -22,7 +28,9 @@ from medre.core.events import (
     EventMetadata,
     EventRelation,
     NativeMetadata,
+    NativeRef,
 )
+from medre.core.events.canonical import RelationTargetFact
 from medre.core.rendering.renderer import RenderingContext
 from msgspec.structs import replace as replace_event
 
@@ -75,15 +83,133 @@ def renderer(monkeypatch):
 
 
 async def render(renderer, event=None, **ctx_overrides):
+    ctx_overrides.setdefault("delivery_strategy", "direct")
     return await renderer.render(
         message() if event is None else event,
         RenderingContext(
             target_adapter=TARGET,
             target_platform="discord",
-            delivery_strategy="direct",
             **ctx_overrides,
         ),
     )
+
+
+def reply(
+    *,
+    ref: NativeRef | None = None,
+    fact: RelationTargetFact | None = None,
+    fallback_text: str | None = "Earlier topic",
+) -> CanonicalEvent:
+    relation = EventRelation(
+        relation_type="reply",
+        target_event_id="canonical-target",
+        target_native_ref=ref,
+        key=None,
+        fallback_text=fallback_text,
+        target_fact=fact,
+    )
+    return replace_event(message(), relations=(relation,))
+
+
+async def test_bound_reply_renders_the_native_payload(renderer):
+    event = reply(ref=NativeRef(TARGET, CHANNEL, "111"))
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert result.payload == {
+        "text": "[MA] River: Hello from Matrix",
+        "reply": "111",
+        "reply_must_exist": False,
+        "mentions_reply": False,
+    }
+    assert result.fallback_applied is None
+
+
+async def test_bound_fact_renders_the_native_payload(renderer):
+    fact = RelationTargetFact(
+        status="bound",
+        adapter=TARGET,
+        native_channel_id=CHANNEL,
+        native_message_id="222",
+    )
+    result = await render(renderer, reply(fact=fact), target_channel=CHANNEL)
+    assert result.payload["reply"] == "222"
+    assert result.payload["reply_must_exist"] is False
+    assert result.payload["mentions_reply"] is False
+    assert "replying to" not in result.payload["text"]
+    assert result.fallback_applied is None
+
+
+async def test_native_reply_body_shares_the_char_budget(renderer):
+    event = reply(ref=NativeRef(TARGET, CHANNEL, "111"), fallback_text=None)
+    result = await render(renderer, event, target_channel=CHANNEL, max_text_chars=20)
+    assert result.payload["text"] == "[MA] River: Hello fr"
+    assert len(result.payload["text"]) == 20
+    assert result.payload["reply"] == "111"
+    assert result.metadata["truncated"] is True
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        reply(),  # no native target resolved
+        reply(ref=NativeRef(TARGET, "999", "111")),  # different channel
+        reply(ref=NativeRef("tg-bridge", CHANNEL, "111")),  # different adapter
+        reply(
+            fact=RelationTargetFact(
+                status="out_of_scope",
+                adapter=TARGET,
+                native_channel_id=CHANNEL,
+                native_message_id="111",
+            )
+        ),
+    ],
+)
+async def test_unresolved_reply_keeps_readable_inline_text(renderer, event):
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert result.payload == {
+        "text": "[MA] River: [replying to: Earlier topic] Hello from Matrix"
+    }
+    assert result.fallback_applied == "relation_reply"
+
+
+async def test_fallback_strategy_never_emits_the_native_payload(renderer):
+    event = reply(ref=NativeRef(TARGET, CHANNEL, "111"))
+    result = await render(
+        renderer, event, target_channel=CHANNEL, delivery_strategy="fallback_text"
+    )
+    assert result.payload["text"] == (
+        "[MA] River: [replying to: Earlier topic] Hello from Matrix"
+    )
+    assert set(result.payload) == {"text"}
+    assert result.fallback_applied == "strategy_fallback_text"
+    assert result.metadata["strategy_relation_type"] == "reply"
+
+
+async def test_reply_needs_exactly_one_reply_relation(renderer):
+    relation = reply(ref=NativeRef(TARGET, CHANNEL, "111")).relations[0]
+    event = replace_event(message(), relations=(relation, relation))
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert "reply" not in result.payload
+    assert "[replying to: Earlier topic]" in result.payload["text"]
+    assert result.fallback_applied == "relation_reply"
+
+
+async def test_unrepresented_relations_still_report_their_fallback(renderer):
+    thread_relation = EventRelation(
+        relation_type="thread",
+        target_event_id="earlier",
+        target_native_ref=None,
+        key=None,
+        fallback_text="Earlier topic",
+    )
+    reply_event = reply(ref=NativeRef(TARGET, CHANNEL, "111"))
+    event = replace_event(
+        reply_event,
+        relations=(*reply_event.relations, thread_relation),
+    )
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert result.payload["reply"] == "111"
+    assert "[thread on: Earlier topic]" in result.payload["text"]
+    assert result.fallback_applied == "relation_thread"
 
 
 @pytest.mark.parametrize("kind", [EventKind.SYSTEM_AUDIT, EventKind.MESSAGE_FILE])

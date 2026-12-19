@@ -9,8 +9,8 @@ are indexed in
 
 1. Create an app and bot in the [Discord Developer Portal](https://discord.com/developers/applications).
    Enable **Message Content Intent** on the Bot page. Include the bot scope when
-   installing it to the server and grant **View Channel** and **Send Messages**
-   only in the text channels it should bridge.
+   installing it to the server and grant **View Channel**, **Send Messages**, and
+   **Read Message History** only in the text channels it should bridge.
 2. Enable Discord's Developer Mode and copy the channel ID. Use a regular server
    text channel. Each channel belongs in `channel_allowlist` as a quoted ID.
 3. Install MEDRE and the Discord adapter. With

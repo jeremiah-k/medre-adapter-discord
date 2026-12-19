@@ -7,6 +7,7 @@ from datetime import datetime
 
 import hikari
 from aiohttp import ClientConnectionError
+from hikari.messages import MessageReferenceType
 from medre.core.contracts import AdapterPermanentError, AdapterSendError
 
 from .config import DiscordConfig, parse_channel
@@ -36,7 +37,9 @@ class DiscordSession:
     def __init__(
         self,
         config: DiscordConfig,
-        on_message: Callable[[str, str, str, datetime, str, str, str], None],
+        on_message: Callable[
+            [str, str, str, datetime, str, str, str, tuple[str, str] | None], None
+        ],
         logger: logging.Logger,
     ) -> None:
         self._channels = {
@@ -61,6 +64,24 @@ class DiscordSession:
         async def on_started(_: hikari.StartedEvent) -> None:
             began.set()
 
+        def reply_reference(
+            event: hikari.GuildMessageCreateEvent,
+        ) -> tuple[str, str] | None:
+            # A typed reply reference only; referenced-message content is never
+            # quoted or re-embedded here.
+            reference = event.message.message_reference
+            if reference is not None:
+                if (
+                    reference.type != MessageReferenceType.DEFAULT
+                    or reference.id is None
+                ):
+                    return None
+                return str(reference.channel_id), str(reference.id)
+            referenced = event.message.referenced_message
+            if referenced is not None:
+                return str(referenced.channel_id), str(referenced.id)
+            return None
+
         async def on_create(event: hikari.GuildMessageCreateEvent) -> None:
             if (
                 not self._ready
@@ -79,6 +100,7 @@ class DiscordSession:
                 str(event.guild_id),
                 str(event.author.id),
                 member.display_name if member else event.author.display_name,
+                reply_reference(event),
             )
 
         self._started = began
@@ -131,12 +153,14 @@ class DiscordSession:
         if self.bot.is_alive:
             await self.bot.close()
 
-    async def send(self, channel: int, text: str, nonce: str) -> str:
+    async def send(
+        self, channel: int, text: str, nonce: str, *, reply: str | None = None
+    ) -> str:
         if not self._ready or not self.connected:
             raise AdapterSendError("Discord Gateway is disconnected")
         try:
             async with asyncio.timeout(SEND_TIMEOUT):
-                message = await self._create_message(channel, text, nonce)
+                message = await self._create_message(channel, text, nonce, reply)
         except AdapterSendError:
             raise
         except Exception:
@@ -150,19 +174,23 @@ class DiscordSession:
         return str(message.id)
 
     async def _create_message(
-        self, channel: int, text: str, nonce: str
+        self, channel: int, text: str, nonce: str, reply: str | None = None
     ) -> hikari.Message:
         for retry in (False, True):
             try:
-                return await self.bot.rest.create_message(
-                    channel,
-                    text,
-                    mentions_everyone=False,
-                    mentions_reply=False,
-                    user_mentions=False,
-                    role_mentions=False,
-                    nonce=nonce,
-                )
+                kwargs: dict[str, object] = {
+                    "mentions_everyone": False,
+                    "mentions_reply": False,
+                    "user_mentions": False,
+                    "role_mentions": False,
+                    "nonce": nonce,
+                }
+                if reply is not None:
+                    # A vanished target degrades to a plain message instead of
+                    # failing the send.
+                    kwargs["reply"] = int(reply)
+                    kwargs["reply_must_exist"] = False
+                return await self.bot.rest.create_message(channel, text, **kwargs)
             except hikari.RateLimitTooLongError as exc:
                 if retry:
                     raise AdapterSendError(
