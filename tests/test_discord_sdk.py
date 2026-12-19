@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import traceback
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -166,6 +167,7 @@ async def test_gateway_filter_readiness_and_rest_handoff(gateway):
             await adapter.deliver(result)
         assert "example-secret" not in str(error.value)
         assert error.value.__suppress_context__
+        assert "example-secret" not in "".join(traceback.format_exception(error.value))
         bot.shards[0].is_connected = False
         assert (await adapter.health_check()).health == "degraded"
     finally:
@@ -812,10 +814,17 @@ async def test_typing_rest_pulse_and_guild_typing_ingest(gateway):
                 TypingUpdate(TypingTarget("discord_bridge", "11"), 10)
             )
         bot.rest.trigger_typing.side_effect = TimeoutError("example-secret")
-        with pytest.raises(AdapterPermanentError, match="typing acceptance is unknown"):
+        with pytest.raises(
+            AdapterPermanentError, match="typing acceptance is unknown"
+        ) as error:
             await adapter.send_typing(
                 TypingUpdate(TypingTarget("discord_bridge", "11"), 10)
             )
+        assert (
+            "example-secret" not in f"{error.value.__class__.__name__}: {error.value}"
+        )
+        assert error.value.__suppress_context__
+        assert "example-secret" not in "".join(traceback.format_exception(error.value))
         bot.rest.trigger_typing.side_effect = None
 
         listen = bot.listeners[hikari.GuildTypingEvent]
@@ -917,19 +926,30 @@ async def test_reaction_payload_reaches_rest_and_ingests_reaction_adds(gateway):
             11, 18446744073709551615, "\U0001f44d"
         )
 
-        # A vanished target refuses permanently before any submission.
-        vanished = hikari.NotFoundError("http://loopback", {}, b"gone")
+        # A vanished target refuses permanently before any submission, and
+        # the raised error — never the SDK fixture — carries no raw body.
+        vanished = hikari.NotFoundError("http://loopback", {}, b"gone-secret")
         bot.rest.add_reaction.side_effect = vanished
-        with pytest.raises(AdapterPermanentError, match="no longer exists"):
+        with pytest.raises(AdapterPermanentError, match="no longer exists") as error:
             await adapter.deliver(result)
-        assert "secret" not in str(vanished)
+        assert "gone-secret" not in f"{error.value.__class__.__name__}: {error.value}"
+        assert error.value.__suppress_context__
+        assert "gone-secret" not in "".join(traceback.format_exception(error.value))
 
         # A 403 is terminal too: the wire refused the reaction outright.
-        refused = hikari.ForbiddenError("http://loopback", {}, b"forbidden")
+        refused = hikari.ForbiddenError("http://loopback", {}, b"forbidden-secret")
         bot.rest.add_reaction.side_effect = refused
-        with pytest.raises(AdapterPermanentError, match="rejected the reaction"):
+        with pytest.raises(
+            AdapterPermanentError, match="rejected the reaction"
+        ) as error:
             await adapter.deliver(result)
-        assert "secret" not in str(refused)
+        assert (
+            "forbidden-secret" not in f"{error.value.__class__.__name__}: {error.value}"
+        )
+        assert error.value.__suppress_context__
+        assert "forbidden-secret" not in "".join(
+            traceback.format_exception(error.value)
+        )
 
         bot.rest.add_reaction.side_effect = None
         listen = bot.listeners[hikari.GuildReactionAddEvent]
@@ -1343,6 +1363,8 @@ async def test_mutation_payloads_reach_rest_and_ingest_updates_deletes(gateway):
                 RenderingResult("source", "discord_bridge", "11", {"delete": "56"})
             )
         assert "example-secret" not in str(error.value)
+        assert error.value.__suppress_context__
+        assert "example-secret" not in "".join(traceback.format_exception(error.value))
         bot.rest.delete_message.side_effect = None
         await bot.listeners[hikari.GuildMessageDeleteEvent](
             SimpleNamespace(channel_id=11, message_id=56, guild_id=42)
