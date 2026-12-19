@@ -89,7 +89,7 @@ class DiscordSession:
             [str, str, str, datetime, str, str, str, tuple[str, str] | None], None
         ],
         logger: logging.Logger,
-        on_typing: Callable[[str, str], Awaitable[None]] | None = None,
+        on_typing: Callable[[str, str, datetime], Awaitable[None]] | None = None,
         on_reaction: (
             Callable[[str, str, str, str | None, str, str], None] | None
         ) = None,
@@ -172,7 +172,9 @@ class DiscordSession:
         async def on_typing_event(event: hikari.GuildTypingEvent) -> None:
             # One composing actor per event; other bots and the relay's own
             # identity are never re-published even if the Gateway ever echoes
-            # them.
+            # them. The start instant travels with the pulse so a replayed
+            # event whose lifetime already expired is never published as a
+            # fresh indicator.
             if not self._ready or int(event.channel_id) not in self._channels:
                 return
             if (
@@ -181,7 +183,7 @@ class DiscordSession:
                 or (self._self_id is not None and int(event.user_id) == self._self_id)
             ):
                 return
-            await on_typing(str(event.channel_id), str(event.user_id))
+            await on_typing(str(event.channel_id), str(event.user_id), event.timestamp)
 
         def removal_token(event: hikari.GuildReactionDeleteEvent) -> str | None:
             # MESSAGE_REACTION_REMOVE omits the animated flag, so the

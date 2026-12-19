@@ -1022,12 +1022,14 @@ async def test_typing_rest_pulse_and_guild_typing_ingest(gateway):
         bot.rest.trigger_typing.side_effect = None
 
         listen = bot.listeners[hikari.GuildTypingEvent]
+        now = datetime.now(UTC)
         await listen(
             SimpleNamespace(
                 channel_id=11,
                 user_id=73,
                 guild_id=42,
                 member=SimpleNamespace(id=73, is_bot=False),
+                timestamp=now - timedelta(seconds=2),
             )
         )
         ctx.publish_typing.assert_awaited_once()
@@ -1036,7 +1038,23 @@ async def test_typing_rest_pulse_and_guild_typing_ingest(gateway):
         assert activity.channel_id == "11"
         assert activity.sender_id == "73"
         assert activity.typing is True
-        assert 0 < activity.duration_seconds <= 10.0
+        # The pulse publishes only the lifetime the start instant leaves:
+        # two seconds elapsed, so less than the full indicator remains.
+        assert 0 < activity.duration_seconds < 10.0
+
+        # A pulse replayed past its lifetime is dropped, never published
+        # fresh: the destination must not show a member typing after they
+        # stopped.
+        await listen(
+            SimpleNamespace(
+                channel_id=11,
+                user_id=73,
+                guild_id=42,
+                member=SimpleNamespace(id=73, is_bot=False),
+                timestamp=now - timedelta(seconds=30),
+            )
+        )
+        assert ctx.publish_typing.await_count == 1
 
         # The relay bot's own composing state and other bots' pulses are
         # never re-published.
@@ -1046,6 +1064,7 @@ async def test_typing_rest_pulse_and_guild_typing_ingest(gateway):
                 user_id=99,
                 guild_id=42,
                 member=SimpleNamespace(id=99, is_bot=True),
+                timestamp=now,
             )
         )
         await listen(
@@ -1054,6 +1073,7 @@ async def test_typing_rest_pulse_and_guild_typing_ingest(gateway):
                 user_id=77,
                 guild_id=42,
                 member=SimpleNamespace(id=77, is_bot=True),
+                timestamp=now,
             )
         )
         await listen(
@@ -1062,6 +1082,7 @@ async def test_typing_rest_pulse_and_guild_typing_ingest(gateway):
                 user_id=73,
                 guild_id=42,
                 member=SimpleNamespace(id=73, is_bot=False),
+                timestamp=now,
             )
         )
         assert ctx.publish_typing.await_count == 1
@@ -1082,6 +1103,7 @@ async def test_typing_without_a_publish_sink_stays_silent(gateway):
                 user_id=73,
                 guild_id=42,
                 member=SimpleNamespace(id=73, is_bot=False),
+                timestamp=datetime.now(UTC),
             )
         )
         await bot.listeners[hikari.GuildTypingEvent](
@@ -1090,6 +1112,7 @@ async def test_typing_without_a_publish_sink_stays_silent(gateway):
                 user_id=99,
                 guild_id=42,
                 member=SimpleNamespace(id=99, is_bot=True),
+                timestamp=datetime.now(UTC),
             )
         )
     finally:

@@ -719,13 +719,26 @@ class DiscordAdapter(AdapterContract):
         )
         self._admit(event)
 
-    async def _on_typing(self, channel: str, user_id: str) -> None:
-        """Relay one native composing pulse as a transient activity claim."""
+    async def _on_typing(
+        self, channel: str, user_id: str, started_at: datetime
+    ) -> None:
+        """Relay one native composing pulse as a transient activity claim.
+
+        Discord stamps the instant composing started and can replay a
+        missed event on resume: a pulse whose lifetime already expired is
+        dropped, and a live one publishes only the time it has left, so
+        the destination never shows a member typing after they stopped.
+        """
         ctx = self.ctx
         if ctx is None or ctx.publish_typing is None or not self._accepting:
             return
+        remaining = TYPING_PULSE_SECONDS - (ctx.clock() - started_at).total_seconds()
+        if remaining <= 0:
+            return
         try:
-            activity = TypingActivity(channel, user_id, True, TYPING_PULSE_SECONDS)
+            activity = TypingActivity(
+                channel, user_id, True, min(remaining, TYPING_PULSE_SECONDS)
+            )
         except (TypeError, ValueError):
             return
         await ctx.publish_typing(activity)
