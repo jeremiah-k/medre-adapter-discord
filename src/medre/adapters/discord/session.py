@@ -198,7 +198,11 @@ class DiscordSession:
             # custom emoji key by their id, so a rename never orphans the
             # occurrences recorded under the earlier name, and a custom id
             # with no name still keys by the id that is its only stable
-            # part. Unicode emoji key by their exact sequence.
+            # part. Unicode emoji key by their exact sequence. A burst
+            # (super) reaction shares the normal reaction's occurrence:
+            # Discord tracks one user-and-emoji pair across both forms, and
+            # the per-emoji clear event carries no burst flag, so a scoped
+            # clear can end both forms only under one identity.
             if event.emoji_id is None:
                 name = event.emoji_name
                 return name if isinstance(name, str) and name.strip() else None
