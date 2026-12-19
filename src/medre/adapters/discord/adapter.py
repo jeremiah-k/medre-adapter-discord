@@ -321,7 +321,7 @@ class DiscordAdapter(AdapterContract):
         self._ingress_error = False
         self._dropped = 0
         self._relay_deleted: dict[str, None] = {}
-        self._edit_gates: dict[tuple[str, str], _EditGate] = {}
+        self._edit_gates: dict[tuple[int, str], _EditGate] = {}
 
     async def start(self, ctx: AdapterContext) -> None:
         from .session import DiscordSession, startup_reason
@@ -401,11 +401,11 @@ class DiscordAdapter(AdapterContract):
             del self._relay_deleted[next(iter(self._relay_deleted))]
 
     def _forget_relay_delete(self, message_id: str) -> None:
-        """Drop one remembered delete Discord definitively refused."""
+        """Drop one remembered delete this attempt did not perform."""
         self._relay_deleted.pop(message_id, None)
 
     @contextlib.asynccontextmanager
-    async def _edit_target_gate(self, channel: str, target: str) -> AsyncIterator[None]:
+    async def _edit_target_gate(self, channel: int, target: str) -> AsyncIterator[None]:
         """Hold this deliver call against same-target edits until it ends.
 
         The gate covers the whole ``edit_message`` call including its
