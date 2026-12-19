@@ -2058,8 +2058,8 @@ async def test_successful_delete_keeps_its_held_echo_suppressed(gateway):
     """A relay request that succeeds keeps suppressing the held notice.
 
     The claim of a performed delete is never released, so a notice that
-    arrived while the request was pending stays held: it was the relay's
-    own echo, and no later release can resurrect it.
+    arrived while the request was still in flight stays held: it was the
+    relay's own echo, and no later release can resurrect it.
     """
     import hikari
 
@@ -2068,18 +2068,31 @@ async def test_successful_delete_keeps_its_held_echo_suppressed(gateway):
     adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
     await adapter.start(ctx)
     listen = bot.listeners[hikari.GuildMessageDeleteEvent]
+    reached = asyncio.Event()
+    release = asyncio.Event()
+
+    async def pending(*args: object, **kwargs: object) -> None:
+        reached.set()
+        await release.wait()
+
+    bot.rest.delete_message.side_effect = pending
+    delivering: asyncio.Task[object] | None = None
     try:
         delivering = asyncio.create_task(
             adapter.deliver(
                 RenderingResult("source", "discord_bridge", "11", {"delete": "77"})
             )
         )
-        async with asyncio.timeout(1):
-            while True:
-                if "77" in adapter._relay_deleted:
-                    break
-                await asyncio.sleep(0)
+        # Wait for the request to be in flight before dispatching the echo,
+        # so the notice provably arrives while the claim is still pending:
+        # the reservation is remembered before the request leaves, and the
+        # listener holds the notice before it returns.
+        await asyncio.wait_for(reached.wait(), 1)
+        assert "77" in adapter._relay_deleted
         await listen(SimpleNamespace(channel_id=11, message_id=77, guild_id=42))
+        assert "77" in adapter._held_deletes
+        assert ctx.admit_inbound.await_count == 0
+        release.set()
         await asyncio.wait_for(delivering, 1)
         async with asyncio.timeout(1):
             await adapter._queue.join()
@@ -2092,6 +2105,10 @@ async def test_successful_delete_keeps_its_held_echo_suppressed(gateway):
             await adapter._queue.join()
         assert ctx.admit_inbound.await_count == 0
     finally:
+        release.set()
+        if delivering is not None and not delivering.done():
+            delivering.cancel()
+            await asyncio.gather(delivering, return_exceptions=True)
         await adapter.stop()
 
 
