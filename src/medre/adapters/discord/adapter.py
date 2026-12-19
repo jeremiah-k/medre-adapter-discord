@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import re
 import unicodedata
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal
@@ -69,6 +71,23 @@ _OPERATION_KEYS: dict[str, frozenset[str]] = {
 # A reaction key travels verbatim as a Discord emoji token; anything
 # carrying layout bytes is not an emoji and never reaches the wire.
 _EMOJI_TOKEN_MAX_CHARS = 128
+
+
+class _EditGate:
+    """One edit target's lock and its explicit waiter count.
+
+    Entries live in the adapter's per-target map only while a task holds the
+    lock or waits for it; the releaser prunes an entry once the last waiter
+    has left and the lock is unlocked, so idle targets accumulate no locks.
+    No private asyncio state is read, and a cancelled waiter leaves the
+    counts consistent.
+    """
+
+    __slots__ = ("lock", "waiters")
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.waiters = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,6 +298,7 @@ class DiscordAdapter(AdapterContract):
         self._ingress_error = False
         self._dropped = 0
         self._relay_deleted: dict[str, None] = {}
+        self._edit_gates: dict[tuple[str, str], _EditGate] = {}
 
     async def start(self, ctx: AdapterContext) -> None:
         from .session import DiscordSession, startup_reason
@@ -360,6 +380,41 @@ class DiscordAdapter(AdapterContract):
     def _forget_relay_delete(self, message_id: str) -> None:
         """Drop one remembered delete Discord definitively refused."""
         self._relay_deleted.pop(message_id, None)
+
+    @contextlib.asynccontextmanager
+    async def _edit_target_gate(self, channel: str, target: str) -> AsyncIterator[None]:
+        """Hold this deliver call against same-target edits until it ends.
+
+        The gate covers the whole ``edit_message`` call including its
+        internal retry cycle, so a slower older attempt can never apply
+        after a newer edit of the same target.
+        """
+        key = (channel, target)
+        gate = self._edit_gates.get(key)
+        if gate is None:
+            gate = _EditGate()
+            self._edit_gates[key] = gate
+        gate.waiters += 1
+        try:
+            await gate.lock.acquire()
+        except BaseException:
+            gate.waiters -= 1
+            self._prune_edit_gate(key, gate)
+            raise
+        gate.waiters -= 1
+        try:
+            yield
+        finally:
+            gate.lock.release()
+            self._prune_edit_gate(key, gate)
+
+    def _prune_edit_gate(self, key: tuple[str, str], gate: _EditGate) -> None:
+        if (
+            gate.waiters == 0
+            and not gate.lock.locked()
+            and self._edit_gates.get(key) is gate
+        ):
+            del self._edit_gates[key]
 
     def _on_edit(
         self,
@@ -581,8 +636,13 @@ class DiscordAdapter(AdapterContract):
                 )
             elif operation.kind == "edit":
                 # An edit replaces the target in place and mints no new
-                # native message identity of its own.
-                await self._session.edit_message(channel, operation.target, text or "")
+                # native message identity of its own. Same-target edits
+                # serialize across the whole REST call, so an older retry
+                # can never apply after a newer edit.
+                async with self._edit_target_gate(channel, operation.target):
+                    await self._session.edit_message(
+                        channel, operation.target, text or ""
+                    )
                 native_id = None
             elif operation.kind == "delete":
                 # A delete the relay performed itself echoes back as a

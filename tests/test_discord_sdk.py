@@ -1412,6 +1412,47 @@ async def test_edit_retry_refusal_keeps_acceptance_unknown(gateway, monkeypatch)
         await adapter.stop()
 
 
+async def test_same_target_edits_serialize_their_rest_attempts(gateway, monkeypatch):
+    import hikari
+
+    bot, _ = gateway
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(context())
+    try:
+        monkeypatch.setattr("medre.adapters.discord.session.REST_RETRY_DELAY", 0.05)
+        sequence: list[str] = []
+
+        async def edit_rest(channel, message_id, text):
+            sequence.append(f"begin:{text}")
+            if text == "A" and sequence.count("begin:A") == 1:
+                raise hikari.InternalServerError("http://loopback", 500, {}, b"boom")
+            sequence.append(f"ok:{text}")
+
+        bot.rest.edit_message.side_effect = edit_rest
+        results = (
+            RenderingResult(
+                "source",
+                "discord_bridge",
+                "11",
+                {"text": "A", "edit": "18446744073709551615"},
+            ),
+            RenderingResult(
+                "source",
+                "discord_bridge",
+                "11",
+                {"text": "B", "edit": "18446744073709551615"},
+            ),
+        )
+        await asyncio.gather(*(adapter.deliver(result) for result in results))
+        # The second edit's REST call waits out the first edit's whole retry
+        # cycle: no attempt of B interleaves between A's two attempts.
+        assert sequence == ["begin:A", "begin:A", "ok:A", "begin:B", "ok:B"]
+        # The waiter-counted gate entry pruned itself once both edits left.
+        assert adapter._edit_gates == {}
+    finally:
+        await adapter.stop()
+
+
 async def test_native_operation_wire_shapes_over_loopback(monkeypatch):
     """Edits, deletes, reactions, and typing pulse hit their REST routes
     with the exact wire shapes Discord defines."""
