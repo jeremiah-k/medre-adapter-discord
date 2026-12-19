@@ -119,9 +119,11 @@ def custom_emoji_parts(token: str) -> tuple[str, int] | None:
     Discord's reaction endpoint accepts a custom emoji only as its
     ``name:id`` key, so callers convert the ``<:name:id>`` mention before
     the wire; passing the mention verbatim would quote its angle brackets.
+    The captured id must be a positive snowflake: an out-of-range number
+    is not a Discord emoji and never selects the native reaction path.
     """
     match = _CUSTOM_EMOJI.fullmatch(token)
-    if match is None:
+    if match is None or snowflake_target(match["id"]) is None:
         return None
     return match["name"], int(match["id"])
 
@@ -158,7 +160,9 @@ def is_discord_emoji_token(key: object) -> bool:
     """
     if not isinstance(key, str) or not key or len(key) > _EMOJI_TOKEN_MAX_CHARS:
         return False
-    if _CUSTOM_EMOJI.fullmatch(key) is not None:
+    # Custom mentions go through the same parser the REST call uses, so
+    # the token gate and the wire agree on which ids are real snowflakes.
+    if custom_emoji_parts(key) is not None:
         return True
     has_symbol = False
     index = 0

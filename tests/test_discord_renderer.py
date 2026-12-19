@@ -238,6 +238,32 @@ async def test_custom_emoji_key_reaches_the_payload_verbatim(renderer):
     assert result.payload["reaction"] == "<:shake:999>"
 
 
+@pytest.mark.parametrize(
+    "key",
+    [
+        "<:wave:18446744073709551616>",  # 2**64: past the snowflake range
+        "<:wave:0123>",  # not a positive decimal identity
+    ],
+)
+async def test_out_of_range_custom_emoji_id_keeps_readable_prose(renderer, key):
+    # A mention whose captured id is not a positive snowflake is not a
+    # Discord emoji: the reaction keeps its readable prose instead of
+    # selecting a native delivery the API would refuse.
+    event = reaction(key=key, ref=NativeRef(TARGET, CHANNEL, "111"))
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert "reaction" not in result.payload
+    assert result.fallback_applied == "relation_reaction"
+
+
+async def test_largest_in_range_custom_emoji_id_renders_natively(renderer):
+    # 2**64 - 1 is a valid snowflake and stays on the native path.
+    event = reaction(
+        key="<:wave:18446744073709551615>", ref=NativeRef(TARGET, CHANNEL, "111")
+    )
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert result.payload["reaction"] == "<:wave:18446744073709551615>"
+
+
 async def test_fully_qualified_arrow_key_renders_the_native_reaction(renderer):
     # The math-category arrow is an emoji only in its fully-qualified VS16
     # form; the destination-resolved reaction renders natively instead of
