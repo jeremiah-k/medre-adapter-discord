@@ -1338,10 +1338,15 @@ async def test_mutation_payloads_reach_rest_and_ingest_updates_deletes(gateway):
         bot.rest.delete_message.side_effect = hikari.ForbiddenError(
             "http://loopback", {}, b"denied"
         )
-        with pytest.raises(DeleteRefused, match="rejected the delete"):
+        with pytest.raises(DeleteRefused, match="rejected the delete") as error:
             await adapter.deliver(
                 RenderingResult("source", "discord_bridge", "11", {"delete": "55"})
             )
+        # The raw SDK refusal never reaches the traceback: the cause is
+        # dropped, so core's failure logging cannot echo the wire body.
+        assert error.value.__suppress_context__
+        assert error.value.__cause__ is None
+        assert "denied" not in "".join(traceback.format_exception(error.value))
         bot.rest.delete_message.side_effect = None
         await bot.listeners[hikari.GuildMessageDeleteEvent](
             SimpleNamespace(channel_id=11, message_id=55, guild_id=42)

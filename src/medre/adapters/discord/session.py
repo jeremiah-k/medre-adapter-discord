@@ -399,8 +399,8 @@ class DiscordSession:
                 "Discord requested a retry delay",
                 retry_after_seconds=exc.retry_after,
             ) from None
-        except hikari.ClientHTTPResponseError as exc:
-            raise DeleteRefused("Discord rejected the delete") from exc
+        except hikari.ClientHTTPResponseError:
+            raise DeleteRefused("Discord rejected the delete") from None
         except Exception:
             raise AdapterPermanentError(
                 "Discord delete acceptance is unknown; inspect the channel before replay"
