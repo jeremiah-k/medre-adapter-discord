@@ -495,6 +495,10 @@ async def test_fake_send_typing_ignores_clears_like_the_real_adapter():
         await fake.send_typing(pulse)
         assert fake.last_typing is pulse
         assert fake.last_typing.typing is True
+        # A second allowed clear after the pulse records nothing: the no-op
+        # keeps the recorded pulse instead of assigning None over it.
+        await fake.send_typing(clear)
+        assert fake.last_typing is pulse
     finally:
         await fake.stop()
 
