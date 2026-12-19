@@ -281,7 +281,10 @@ async def test_reaction_requires_one_relation_in_total(renderer):
     )
     event = replace_event(
         reaction(ref=NativeRef(TARGET, CHANNEL, "111")),
-        relations=(*reaction().relations, thread_relation),
+        relations=(
+            *reaction(ref=NativeRef(TARGET, CHANNEL, "111")).relations,
+            thread_relation,
+        ),
     )
     result = await render(renderer, event, target_channel=CHANNEL)
     assert "reaction" not in result.payload
@@ -365,9 +368,19 @@ async def test_bound_owned_fact_renders_the_native_edit(renderer):
 async def test_only_mutation_events_render_a_native_mutation(renderer, kind):
     # An event of another kind that carries a bound mutation relation keeps
     # the readable prose; a native artifact cannot be driven by a relation
-    # alone.
+    # alone. The mutation carries a bound_owned fact so the kind guard, not
+    # the fact gate, is the sole refusal reason under test.
     event = replace_event(
-        mutation(kind, text=None, ref=NativeRef(TARGET, CHANNEL, "111")),
+        mutation(
+            kind,
+            text=None,
+            fact=RelationTargetFact(
+                status="bound_owned",
+                adapter=TARGET,
+                native_channel_id=CHANNEL,
+                native_message_id="111",
+            ),
+        ),
         event_kind="message.created",
     )
     result = await render(renderer, event, target_channel=CHANNEL)
@@ -593,7 +606,19 @@ async def test_out_of_scope_mutation_fact_keeps_readable_prose(renderer):
     ["edit", "delete"],
 )
 async def test_fallback_strategy_never_emits_the_native_mutation(renderer, kind):
-    event = mutation(kind, text=None, ref=NativeRef(TARGET, CHANNEL, "111"))
+    # A bound_owned fact keeps the fact gate satisfied so the fallback
+    # strategy guard, not the fact gate, is the sole refusal reason under
+    # test.
+    event = mutation(
+        kind,
+        text=None,
+        fact=RelationTargetFact(
+            status="bound_owned",
+            adapter=TARGET,
+            native_channel_id=CHANNEL,
+            native_message_id="111",
+        ),
+    )
     result = await render(
         renderer, event, target_channel=CHANNEL, delivery_strategy="fallback_text"
     )
