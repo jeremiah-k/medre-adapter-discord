@@ -2198,6 +2198,29 @@ async def test_edit_retry_refusal_keeps_acceptance_unknown(gateway, monkeypatch)
         with pytest.raises(AdapterPermanentError, match="no longer exists"):
             await adapter.deliver(result)
         assert bot.rest.edit_message.await_count == 6
+
+        # Any 404 on the retry keeps the outcome unknown, not just the
+        # missing-message code: Unknown Channel after a retryable first
+        # attempt proves nothing about a submission that may already have
+        # applied. The first-attempt refusal stays terminal below.
+        unknown_channel = hikari.NotFoundError(
+            "http://loopback",
+            {},
+            b'{"code": 10003, "message": "Unknown Channel"}',
+            message="Unknown Channel",
+            code=10003,
+        )
+        bot.rest.edit_message.side_effect = [
+            hikari.InternalServerError("http://loopback", 500, {}, b"boom"),
+            unknown_channel,
+        ]
+        with pytest.raises(AdapterPermanentError, match="acceptance is unknown"):
+            await adapter.deliver(result)
+        assert bot.rest.edit_message.await_count == 8
+        bot.rest.edit_message.side_effect = unknown_channel
+        with pytest.raises(AdapterPermanentError, match="rejected the edit"):
+            await adapter.deliver(result)
+        assert bot.rest.edit_message.await_count == 9
     finally:
         await adapter.stop()
 

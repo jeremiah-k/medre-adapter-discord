@@ -464,6 +464,12 @@ class DiscordSession:
                             retry_after_seconds=exc.retry_after,
                         ) from None
                     except hikari.NotFoundError as exc:
+                        if retry:
+                            # A retry runs only after a retryable first
+                            # attempt, which may already have applied; any
+                            # 404 now proves nothing about that submission's
+                            # outcome, whatever resource Discord names.
+                            raise
                         if exc.code != UNKNOWN_MESSAGE_CODE:
                             # Only Unknown Message establishes the target's
                             # absence; any other 404 is a refusal that says
@@ -471,12 +477,6 @@ class DiscordSession:
                             raise AdapterPermanentError(
                                 "Discord rejected the edit"
                             ) from None
-                        if retry:
-                            # A retry runs only after a retryable first
-                            # attempt, which may already have applied; the
-                            # target's absence proves nothing about that
-                            # submission's outcome.
-                            raise
                         raise AdapterPermanentError(
                             "Discord cannot edit a message that no longer exists"
                         ) from None
