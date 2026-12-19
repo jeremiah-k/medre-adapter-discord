@@ -250,14 +250,24 @@ class DiscordRenderer:
             *(native_delete[:1] if native_delete is not None else ()),
             *(native_reaction[:1] if native_reaction is not None else ()),
         )
+        body = extract_message_body(event)
         if represented:
-            text = compose_relation_text(
-                event,
-                extract_message_body(event),
-                represented=represented,
-            )
+            text = compose_relation_text(event, body, represented=represented)
         else:
             text = extract_event_text(event)
+        # A native edit replaces the target's body, so its inline reply
+        # context is prose inside the replacement payload: the body reserves
+        # the text budget and the prose survives only beside it.
+        reply_prose = ""
+        if (
+            native_edit is not None
+            and reply_relation is not None
+            and reply_relation not in represented
+        ):
+            if body and text.endswith(body):
+                reply_prose = text[: -len(body) - 1]
+            elif not body:
+                reply_prose = text
 
         prefix_template = adapter_config.relay_prefix
         has_body = bool(text)
@@ -314,12 +324,26 @@ class DiscordRenderer:
             ctx.max_text_chars if ctx.max_text_chars is not None else TEXT_CHARS_LIMIT
         )
         max_text_chars = max(0, min(selected_max_text_chars, TEXT_CHARS_LIMIT))
+        if (
+            reply_prose
+            and len(rendered_prefix) + len(reply_prose) + 1 + len(body) > max_text_chars
+        ):
+            # The replacement body reserves the budget: the reply prose drops
+            # from the edited body instead of truncating the body away.
+            text = rendered_prefix + body
+            reply_prose = ""
 
         original_length = len(text)
         text, truncated_chars = truncate_text(text, max_text_chars=max_text_chars)
         text, truncated_bytes, _, _ = truncate_text_bytes(text, ctx.max_text_bytes)
         was_truncated = truncated_chars or truncated_bytes
-        if has_body and len(text) <= len(rendered_prefix):
+        # A body-less edit payload would replace the target's body with a
+        # prose fragment, so refuse while any retained prose still covers
+        # everything past the prefix.
+        prose_room = len(rendered_prefix) + (
+            (len(reply_prose) + 1) if reply_prose else 0
+        )
+        if has_body and len(text) <= prose_room:
             raise ValueError("Discord text budget leaves no room for the message body")
 
         content: dict[str, object] = {}

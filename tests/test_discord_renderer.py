@@ -400,6 +400,80 @@ async def test_an_edit_suppresses_the_native_reply_and_keeps_its_context(rendere
     assert result.fallback_applied == "relation_reply"
 
 
+def edit_with_reply() -> CanonicalEvent:
+    edit_fact = RelationTargetFact(
+        status="bound_owned",
+        adapter=TARGET,
+        native_channel_id=CHANNEL,
+        native_message_id="111",
+    )
+    return replace_event(
+        mutation("edit", fact=edit_fact),
+        relations=(
+            reply(ref=NativeRef(TARGET, CHANNEL, "222")).relations[0],
+            mutation("edit", fact=edit_fact).relations[0],
+        ),
+    )
+
+
+async def test_edit_budget_reserves_the_replacement_body(renderer):
+    # Prefix plus reply prose leave no room for the body at this budget, so
+    # the prose drops and the body keeps the budget; the payload is never a
+    # body-less edit.
+    result = await render(
+        renderer, edit_with_reply(), target_channel=CHANNEL, max_text_chars=24
+    )
+    assert result.payload["edit"] == "111"
+    assert "[replying to" not in result.payload["text"]
+    assert result.payload["text"] == "[MA] River: Hello from M"
+    assert result.metadata["truncated"] is True
+    assert result.fallback_applied == "relation_reply"
+
+
+async def test_edit_budget_that_fits_prefix_and_body_drops_only_the_prose(renderer):
+    # The body reserves the budget first: a budget that holds prefix and
+    # body but not the reply prose delivers the intact body with the edit
+    # attached.
+    result = await render(
+        renderer, edit_with_reply(), target_channel=CHANNEL, max_text_chars=29
+    )
+    assert result.payload == {
+        "text": "[MA] River: Hello from Matrix",
+        "edit": "111",
+    }
+    assert result.metadata["truncated"] is False
+
+
+async def test_edit_budget_leaving_no_room_for_the_body_is_refused(renderer):
+    # A budget that cannot hold the body alone must refuse, not ship a
+    # prose fragment as the replacement body.
+    with pytest.raises(ValueError, match="no room for the message body"):
+        await render(
+            renderer, edit_with_reply(), target_channel=CHANNEL, max_text_chars=12
+        )
+
+
+async def test_bodyless_edit_carrying_only_reply_prose_is_refused(renderer):
+    # An edited event with no replacement body renders its reply context as
+    # prose only; sending it would replace the target's body with that
+    # prose, so the renderer refuses.
+    edit_fact = RelationTargetFact(
+        status="bound_owned",
+        adapter=TARGET,
+        native_channel_id=CHANNEL,
+        native_message_id="111",
+    )
+    event = replace_event(
+        mutation("edit", text=None, fact=edit_fact),
+        relations=(
+            reply(ref=NativeRef(TARGET, CHANNEL, "222")).relations[0],
+            mutation("edit", text=None, fact=edit_fact).relations[0],
+        ),
+    )
+    with pytest.raises(ValueError, match="no room for the message body"):
+        await render(renderer, event, target_channel=CHANNEL)
+
+
 async def test_bound_owned_delete_renders_the_native_payload(renderer):
     event = mutation(
         "delete",
