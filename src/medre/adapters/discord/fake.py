@@ -17,7 +17,7 @@ from medre.core.events.canonical import CanonicalEvent
 from medre.core.events.kinds import EventKind
 from medre.core.rendering.renderer import RenderingResult
 
-from .adapter import validate_reply_target
+from .adapter import validate_native_payload
 from .config import SAMPLE_CHANNEL
 from .events import fake_event
 from .profile import CAPABILITIES, VERSION
@@ -96,11 +96,18 @@ class FakeDiscordAdapter(AdapterContract):
     async def deliver(self, result: RenderingResult) -> AdapterHandoffResult:
         if not self.ctx:
             raise AdapterPermanentError("the Discord fake is stopped")
-        # Share the real adapter's reply-payload gate so both refuse the same
+        # Share the real adapter's payload gate so both refuse the same
         # malformed payloads.
-        validate_reply_target(result.payload)
+        operation = validate_native_payload(result.payload)
+        # A native reaction leaves its target in place and mints no new
+        # native message identity; text-bearing sends mint fresh ids that
+        # round-trip as later relation targets.
+        if operation is None or operation.kind == "reply":
+            native_id = _next_native_id(self.adapter_id)
+        else:
+            native_id = None
         return AdapterHandoffResult(
-            native_message_id=_next_native_id(self.adapter_id),
+            native_message_id=native_id,
             native_channel_id=result.target_channel or SAMPLE_CHANNEL,
             confirmation_level="remote_service",
         )

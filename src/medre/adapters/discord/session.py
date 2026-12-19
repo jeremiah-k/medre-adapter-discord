@@ -42,6 +42,9 @@ class DiscordSession:
         ],
         logger: logging.Logger,
         on_typing: Callable[[str, str], Awaitable[None]] | None = None,
+        on_reaction: (
+            Callable[[str, str, str, str | None, str, str], None] | None
+        ) = None,
     ) -> None:
         self._channels = {
             parse_channel(channel) for channel in config.channel_allowlist
@@ -51,9 +54,16 @@ class DiscordSession:
         self.failed = False
         self._log = logger
         self._watch: asyncio.Task[None] | None = None
+        # Typing and reaction events ride non-privileged intents; no
+        # Developer Portal toggle beyond Message Content is required.
         self.bot = hikari.GatewayBot(
             config.bot_token,
-            intents=hikari.Intents.MESSAGE_CONTENT | hikari.Intents.GUILD_MESSAGES,
+            intents=(
+                hikari.Intents.MESSAGE_CONTENT
+                | hikari.Intents.GUILD_MESSAGES
+                | hikari.Intents.GUILD_MESSAGE_REACTIONS
+                | hikari.Intents.GUILD_MESSAGE_TYPING
+            ),
             max_retries=0,
             max_rate_limit=RATE_LIMIT_WAIT,
             banner=None,
@@ -118,10 +128,46 @@ class DiscordSession:
                 return
             await on_typing(str(event.channel_id), str(event.user_id))
 
+        def reaction_token(event: hikari.GuildReactionAddEvent) -> str | None:
+            # The exact Discord emoji token: a Unicode character or a custom
+            # <:name:id>/<a:name:id> mention. Unknown shapes are dropped
+            # rather than guessed.
+            if event.emoji_id is None:
+                name = event.emoji_name
+                return name if isinstance(name, str) and name.strip() else None
+            name = event.emoji_name
+            if not isinstance(name, str) or not name:
+                return None
+            return f"<{'a' if event.is_animated else ''}:{name}:{event.emoji_id}>"
+
+        async def on_reaction_add(event: hikari.GuildReactionAddEvent) -> None:
+            if not self._ready or int(event.channel_id) not in self._channels:
+                return
+            member = event.member
+            if (
+                on_reaction is None
+                or (member is not None and member.is_bot)
+                or (self._self_id is not None and int(event.user_id) == self._self_id)
+            ):
+                return
+            token = reaction_token(event)
+            if token is None:
+                return
+            member = event.member
+            on_reaction(
+                str(event.channel_id),
+                str(event.message_id),
+                str(event.user_id),
+                member.display_name if member else None,
+                str(event.guild_id),
+                token,
+            )
+
         self._started = began
         self.bot.subscribe(hikari.StartedEvent, on_started)
         self.bot.subscribe(hikari.GuildMessageCreateEvent, on_create)
         self.bot.subscribe(hikari.GuildTypingEvent, on_typing_event)
+        self.bot.subscribe(hikari.GuildReactionAddEvent, on_reaction_add)
 
     @property
     def bot_id(self) -> int | None:
@@ -196,6 +242,33 @@ class DiscordSession:
         except Exception:
             raise AdapterPermanentError(
                 "Discord typing acceptance is unknown"
+            ) from None
+
+    async def add_reaction(self, channel: int, message_id: str, emoji: str) -> None:
+        """Attach one emoji to a message; duplicates are accepted by Discord.
+
+        The reaction carries no native message identity, so nothing is
+        returned for core to persist as an outbound ref.
+        """
+        if not self._ready or not self.connected:
+            raise AdapterSendError("Discord Gateway is disconnected")
+        try:
+            async with asyncio.timeout(SEND_TIMEOUT):
+                await self.bot.rest.add_reaction(channel, int(message_id), emoji)
+        except hikari.RateLimitTooLongError as exc:
+            raise AdapterSendError(
+                "Discord requested a retry delay",
+                retry_after_seconds=exc.retry_after,
+            ) from None
+        except hikari.NotFoundError:
+            raise AdapterPermanentError(
+                "Discord cannot react to a message that no longer exists"
+            ) from None
+        except hikari.ClientHTTPResponseError:
+            raise AdapterPermanentError("Discord rejected the reaction") from None
+        except Exception:
+            raise AdapterPermanentError(
+                "Discord reaction acceptance is unknown; inspect the channel before replay"
             ) from None
 
     async def send(

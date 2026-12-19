@@ -171,6 +171,134 @@ async def test_unresolved_reply_keeps_readable_inline_text(renderer, event):
     assert result.fallback_applied == "relation_reply"
 
 
+def reaction(
+    *,
+    key: str = "\U0001f44d",
+    ref: NativeRef | None = None,
+    fact: RelationTargetFact | None = None,
+    fallback_text: str | None = "Earlier topic",
+    total: int = 1,
+) -> CanonicalEvent:
+    relation = EventRelation(
+        relation_type="reaction",
+        target_event_id="canonical-target",
+        target_native_ref=ref,
+        key=key,
+        fallback_text=fallback_text,
+        target_fact=fact,
+    )
+    return replace_event(
+        message(),
+        event_kind=EventKind.MESSAGE_REACTED,
+        payload={"key": key},
+        relations=(relation, *(((relation,) * (total - 1)) if total > 1 else ())),
+    )
+
+
+async def test_bound_reaction_renders_the_native_payload(renderer):
+    event = reaction(ref=NativeRef(TARGET, CHANNEL, "111"))
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert result.payload == {
+        "reaction": "\U0001f44d",
+        "reaction_target": "111",
+    }
+    assert result.fallback_applied is None
+    assert result.metadata["discord_operation"] == "add_reaction"
+
+
+async def test_bound_fact_renders_the_native_reaction_payload(renderer):
+    fact = RelationTargetFact(
+        status="bound_owned",
+        adapter=TARGET,
+        native_channel_id=CHANNEL,
+        native_message_id="222",
+    )
+    result = await render(renderer, reaction(fact=fact), target_channel=CHANNEL)
+    assert result.payload == {"reaction": "\U0001f44d", "reaction_target": "222"}
+
+
+async def test_only_reacted_events_render_a_native_reaction(renderer):
+    # An authored message that merely carries a reaction relation keeps its
+    # body: a native reaction artifact cannot carry the text too.
+    event = replace_event(
+        reaction(ref=NativeRef(TARGET, CHANNEL, "111")),
+        event_kind="message.created",
+        payload={"text": "Hello from Matrix"},
+    )
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert set(result.payload) == {"text"}
+    assert "Hello from Matrix" in result.payload["text"]
+    assert "reaction" not in result.payload
+    assert result.fallback_applied == "relation_reaction"
+
+
+async def test_custom_emoji_key_reaches_the_payload_verbatim(renderer):
+    event = reaction(key="<:shake:999>", ref=NativeRef(TARGET, CHANNEL, "111"))
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert result.payload["reaction"] == "<:shake:999>"
+
+
+async def test_unrenderable_reaction_key_keeps_readable_prose(renderer):
+    event = reaction(key="+1", ref=NativeRef(TARGET, CHANNEL, "111"))
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert result.payload["text"].startswith("[MA] River: reacted +1 to")
+    assert result.fallback_applied == "relation_reaction"
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        reaction(),  # no native target resolved
+        reaction(ref=NativeRef(TARGET, "999", "111")),  # different channel
+        reaction(ref=NativeRef("tg-bridge", CHANNEL, "111")),  # different adapter
+        reaction(total=2),  # more than one reaction relation
+    ],
+)
+async def test_unresolved_reaction_keeps_readable_prose(renderer, event):
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert set(result.payload) == {"text"}
+    assert "reacted \U0001f44d to" in result.payload["text"]
+    assert result.fallback_applied == "relation_reaction"
+
+
+async def test_fallback_strategy_never_emits_the_native_reaction(renderer):
+    event = reaction(ref=NativeRef(TARGET, CHANNEL, "111"))
+    result = await render(
+        renderer, event, target_channel=CHANNEL, delivery_strategy="fallback_text"
+    )
+    assert set(result.payload) == {"text"}
+    assert result.fallback_applied == "strategy_fallback_text"
+    assert result.metadata["strategy_relation_type"] == "reaction"
+
+
+async def test_reaction_requires_one_relation_in_total(renderer):
+    thread_relation = EventRelation(
+        relation_type="thread",
+        target_event_id="earlier",
+        target_native_ref=None,
+        key=None,
+        fallback_text="Earlier topic",
+    )
+    event = replace_event(
+        reaction(ref=NativeRef(TARGET, CHANNEL, "111")),
+        relations=(*reaction().relations, thread_relation),
+    )
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert "reaction" not in result.payload
+    assert "[thread on: Earlier topic]" in result.payload["text"]
+    assert "reacted \U0001f44d to" in result.payload["text"]
+
+
+async def test_reaction_prose_shares_the_char_budget(renderer):
+    long_key = "\U0001f44d" * 2_000
+    event = reaction(
+        key=long_key, ref=NativeRef(TARGET, CHANNEL, "111"), fallback_text=None
+    )
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert len(result.payload["text"]) == DISCORD_TEXT_CHARS
+    assert result.metadata["truncated"] is True
+
+
 async def test_fallback_strategy_never_emits_the_native_payload(renderer):
     event = reply(ref=NativeRef(TARGET, CHANNEL, "111"))
     result = await render(

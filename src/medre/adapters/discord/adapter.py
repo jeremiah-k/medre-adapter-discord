@@ -6,8 +6,10 @@ import asyncio
 import hashlib
 import json
 import re
+import unicodedata
+from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from medre.core.contracts import (
     AdapterContext,
@@ -26,7 +28,7 @@ from medre.core.ingress.types import DurableIngressDeferredError
 from medre.core.rendering.renderer import RenderingResult
 
 from .config import DiscordConfig, parse_channel
-from .events import message_event
+from .events import message_event, reaction_event
 from .profile import CAPABILITIES, VERSION
 
 if TYPE_CHECKING:
@@ -40,32 +42,107 @@ INGRESS_RETRY_INTERVAL = 0.05
 # lifetime; it expires without a release message.
 TYPING_PULSE_SECONDS = 10.0
 
-# A native reply target is a positive Discord snowflake; anything else is a
+# A native relation target is a positive Discord snowflake; anything else is a
 # malformed payload, not a guessable reference.
 _SNOWFLAKE = re.compile(r"[1-9][0-9]{0,19}")
 _SNOWFLAKE_MAX = 2**64
-_PAYLOAD_KEYS = frozenset({"text", "reply", "reply_must_exist", "mentions_reply"})
 _REPLY_FLAGS = ("reply_must_exist", "mentions_reply")
+# Each payload is exactly one closed operation shape; the renderer emits one
+# of these sets and nothing else passes the shared gate.
+_PLAIN_KEYS = frozenset({"text"})
+_REPLY_KEYS = frozenset({"text", "reply", *_REPLY_FLAGS})
+_REACTION_KEYS = frozenset({"reaction", "reaction_target"})
+_PAYLOAD_KEYS = _PLAIN_KEYS | _REPLY_KEYS | _REACTION_KEYS
+_OPERATION_KEYS: dict[str, frozenset[str]] = {
+    "reply": _REPLY_KEYS,
+    "reaction": _REACTION_KEYS,
+}
+
+# A reaction key travels verbatim as a Discord emoji token; anything
+# carrying layout bytes is not an emoji and never reaches the wire.
+_EMOJI_TOKEN_MAX_CHARS = 128
 
 
-def validate_reply_target(payload: dict[str, object]) -> str | None:
-    """Read the native reply snowflake from a rendered payload, or ``None``.
+@dataclass(frozen=True, slots=True)
+class NativeOperation:
+    """One native payload operation carried by a rendered payload."""
 
-    Raises :class:`AdapterPermanentError` for unexpected payload keys, a
-    malformed or non-false reply trio, or non-boolean reply flags; the
-    renderer, not delivery, owns that decision.
+    kind: Literal["reply", "reaction"]
+    target: str
+    key: str | None = None
+
+
+def snowflake_target(value: object) -> str | None:
+    """Return *value* when it is a positive Discord snowflake string."""
+    if (
+        not isinstance(value, str)
+        or _SNOWFLAKE.fullmatch(value) is None
+        or int(value) >= _SNOWFLAKE_MAX
+    ):
+        return None
+    return value
+
+
+_CUSTOM_EMOJI = re.compile(r"<a?:[A-Za-z0-9_]{1,32}:[0-9]{1,20}>")
+
+# Unicode emoji live almost entirely in the symbol categories. VS16 completes
+# text-presentation sequences, the enclosing keycap completes the ASCII-base
+# keycap emoji (1️⃣, #️⃣, *️⃣), and ZWJ joins multi-codepoint emoji; letter and
+# number code points in other scripts are text, never reaction keys.
+_EMOJI_BASE_CATEGORIES = frozenset({"So", "Sk"})
+_EMOJI_JOINERS = frozenset({"\u200d", "\ufe0f", "\u20e3"})
+_KEYCAP_BASE = "0123456789#*"
+
+
+def is_discord_emoji_token(key: object) -> bool:
+    """Return whether *key* is renderable as a Discord reaction emoji token.
+
+    Discord attaches Unicode emoji (symbol code points, optionally joined by
+    VS16 or ZWJ, or completed as keycap sequences) and custom ``<:name:id>``
+    tokens; whitespace, control, or surrogate bytes, non-symbol script text
+    such as ``你好``, and bare ASCII reaction codes like ``+1`` fail before
+    the wire.
+    """
+    if not isinstance(key, str) or not key or len(key) > _EMOJI_TOKEN_MAX_CHARS:
+        return False
+    if _CUSTOM_EMOJI.fullmatch(key) is not None:
+        return True
+    has_symbol = False
+    index = 0
+    while index < len(key):
+        char = key[index]
+        if char in _KEYCAP_BASE and key[index + 1 : index + 3] == "\ufe0f\u20e3":
+            # The ASCII base is emoji only together with its variation
+            # selector and enclosing keycap.
+            has_symbol = True
+            index += 3
+            continue
+        if char.isspace() or unicodedata.category(char) in {"Cc", "Cs", "Zl", "Zp"}:
+            return False
+        category = unicodedata.category(char)
+        if category in _EMOJI_BASE_CATEGORIES:
+            has_symbol = True
+        elif char not in _EMOJI_JOINERS:
+            return False
+        index += 1
+    return has_symbol
+
+
+def validate_native_payload(payload: dict[str, object]) -> NativeOperation | None:
+    """Read the one native operation from a rendered payload, or ``None``.
+
+    Raises :class:`AdapterPermanentError` for keys outside the payload's one
+    operation shape, a malformed operation shape, or a non-false reply trio;
+    the renderer, not delivery, owns that decision.
     """
     foreign = payload.keys() - _PAYLOAD_KEYS
     if foreign:
         raise AdapterPermanentError(
             f"Discord payload carries unexpected keys: {', '.join(sorted(foreign))}"
         )
+    operations = [key for key in ("reply", "reaction") if key in payload]
     reply = payload.get("reply")
-    if reply is not None and (
-        not isinstance(reply, str)
-        or _SNOWFLAKE.fullmatch(reply) is None
-        or int(reply) >= _SNOWFLAKE_MAX
-    ):
+    if reply is not None and snowflake_target(reply) is None:
         raise AdapterPermanentError(
             "Discord reply target must be a positive snowflake string"
         )
@@ -73,19 +150,54 @@ def validate_reply_target(payload: dict[str, object]) -> str | None:
         value = payload.get(flag)
         if value is not None and not isinstance(value, bool):
             raise AdapterPermanentError(f"Discord {flag} must be a boolean")
-    reply_keys = {"reply", *_REPLY_FLAGS}
-    present = reply_keys & payload.keys()
-    if not present:
+    if not operations:
+        extra = payload.keys() - _PLAIN_KEYS
+        if extra:
+            if extra <= set(_REPLY_FLAGS):
+                raise AdapterPermanentError(
+                    "Discord reply payload requires reply, reply_must_exist, and mentions_reply"
+                )
+            raise AdapterPermanentError(
+                "Discord plain-text payload carries unexpected keys: "
+                + ", ".join(sorted(extra))
+            )
         return None
-    if present != reply_keys or not isinstance(reply, str):
+    if len(operations) > 1:
         raise AdapterPermanentError(
-            "Discord reply payload requires reply, reply_must_exist, and mentions_reply"
+            "Discord payload carries one native operation, not several"
         )
-    if any(payload[flag] is not False for flag in _REPLY_FLAGS):
+    operation = operations[0]
+    extra = payload.keys() - _OPERATION_KEYS[operation]
+    if extra:
         raise AdapterPermanentError(
-            "Discord reply_must_exist and mentions_reply must be false"
+            f"Discord {operation} payload carries unexpected keys: "
+            + ", ".join(sorted(extra))
         )
-    return reply
+    if operation == "reply":
+        if payload.keys() != _REPLY_KEYS or not isinstance(reply, str):
+            raise AdapterPermanentError(
+                "Discord reply payload requires reply, reply_must_exist, and mentions_reply"
+            )
+        if any(payload[flag] is not False for flag in _REPLY_FLAGS):
+            raise AdapterPermanentError(
+                "Discord reply_must_exist and mentions_reply must be false"
+            )
+        return NativeOperation("reply", reply)
+    if "reaction" not in payload or "reaction_target" not in payload:
+        raise AdapterPermanentError(
+            "Discord reaction payload requires reaction and reaction_target"
+        )
+    key = payload["reaction"]
+    if not is_discord_emoji_token(key):
+        raise AdapterPermanentError(
+            "Discord reaction key must be a bounded emoji token without whitespace"
+        )
+    target = snowflake_target(payload["reaction_target"])
+    if target is None:
+        raise AdapterPermanentError(
+            "Discord reaction target must be a positive snowflake string"
+        )
+    return NativeOperation("reaction", target, key=key)
 
 
 def send_nonce(
@@ -148,6 +260,7 @@ class DiscordAdapter(AdapterContract):
                 self._on_message,
                 ctx.logger,
                 on_typing=self._on_typing,
+                on_reaction=self._on_reaction,
             )
             await self._session.start()
             self._ingress = asyncio.create_task(
@@ -186,12 +299,41 @@ class DiscordAdapter(AdapterContract):
             author_name=author_name,
             reply_reference=reply_reference,
         )
+        self._admit(event)
+
+    def _admit(self, event: CanonicalEvent) -> None:
+        if not self._accepting:
+            return
         if self._is_stale_event(event):
             return
         try:
             self._queue.put_nowait(event)
         except asyncio.QueueFull:
             self._dropped += 1
+
+    def _on_reaction(
+        self,
+        channel: str,
+        message_id: str,
+        user_id: str,
+        author_name: str | None,
+        guild_id: str,
+        key: str,
+    ) -> None:
+        """Map one native reaction add onto its canonical reacted event."""
+        if not self._accepting or self.ctx is None:
+            return
+        event = reaction_event(
+            self.adapter_id,
+            channel=channel,
+            message_id=message_id,
+            key=key,
+            timestamp=self.ctx.clock(),
+            guild_id=guild_id,
+            author_id=user_id,
+            author_name=author_name,
+        )
+        self._admit(event)
 
     async def _on_typing(self, channel: str, user_id: str) -> None:
         """Relay one native composing pulse as a transient activity claim."""
@@ -320,29 +462,41 @@ class DiscordAdapter(AdapterContract):
                 "Discord destination must be an allowed channel"
             )
         channel = parse_channel(result.target_channel)
+        operation = validate_native_payload(result.payload)
         text = result.payload.get("text")
-        limit = CAPABILITIES.max_text_chars
-        if (
-            not isinstance(text, str)
-            or not text.strip()
-            or (limit and len(text) > limit)
-        ):
-            raise AdapterPermanentError(
-                "Discord requires one nonempty text message of at most 2000 characters"
-            )
-        reply_target = validate_reply_target(result.payload)
+        if operation is None or operation.kind == "reply":
+            limit = CAPABILITIES.max_text_chars
+            if (
+                not isinstance(text, str)
+                or not text.strip()
+                or (limit and len(text) > limit)
+            ):
+                raise AdapterPermanentError(
+                    "Discord requires one nonempty text message of at most 2000 characters"
+                )
+        else:
+            text = None
         if self._session is None or not self._accepting:
             raise AdapterSendError("Discord session is unavailable")
         provenance = result.attempt_provenance
         ctx = self.ctx
         sink = ctx.report_delivery_feedback if ctx is not None else None
         try:
-            message_id = await self._session.send(
-                channel,
-                text,
-                send_nonce(result, channel, text, reply_target),
-                reply=reply_target,
-            )
+            if operation is None or operation.kind == "reply":
+                reply_target = operation.target if operation is not None else None
+                native_id = await self._session.send(
+                    channel,
+                    text,
+                    send_nonce(result, channel, text, reply_target),
+                    reply=reply_target,
+                )
+            else:
+                # A reaction attaches to the target in place and mints no
+                # new native message identity of its own.
+                await self._session.add_reaction(
+                    channel, operation.target, operation.key or ""
+                )
+                native_id = None
         except asyncio.CancelledError:
             # The service may have accepted the request before cancellation.
             # Core accepts exact-attempt terminal feedback while in_progress.
@@ -365,7 +519,7 @@ class DiscordAdapter(AdapterContract):
                         ctx.logger.warning("Discord cancelled-send checkpoint failed")
             raise
         return AdapterHandoffResult(
-            native_message_id=message_id,
+            native_message_id=native_id,
             native_channel_id=str(channel),
             confirmation_level="remote_service",
         )

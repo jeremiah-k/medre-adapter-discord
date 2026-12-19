@@ -44,8 +44,11 @@ A reply target that core binds to the destination channel is delivered as a
 native Discord reply; it never pings the original author, and a vanished
 target sends as a plain message. Typing is relayed in both directions:
 composing members in allowed channels feed the relay's transient typing
-state, and routes that forward typing pulse the native indicator. Reactions,
-edits, deletes, and attachments remain outside this release.
+state, and routes that forward typing pulse the native indicator. A reaction
+whose emoji and target message both resolve in the destination channel is
+attached natively, and members reacting in allowed channels feed the relay's
+canonical reactions. Edits, deletes, and attachments remain outside this
+release.
 
 A message relayed from a Matrix room can appear as `[MA] River: See you at six`. Add an
 `origin_label` to the source adapter to show a name like `[MA] River/Workshop:`.

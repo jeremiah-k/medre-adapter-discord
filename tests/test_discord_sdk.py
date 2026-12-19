@@ -35,6 +35,7 @@ def gateway(monkeypatch):
                     return_value=SimpleNamespace(id=1234, channel_id=11)
                 ),
                 trigger_typing=AsyncMock(),
+                add_reaction=AsyncMock(),
             )
             self.start_error = None
 
@@ -111,9 +112,11 @@ async def test_gateway_filter_readiness_and_rest_handoff(gateway):
     adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "example-secret"))
     await adapter.start(ctx)
     try:
-        assert (
-            options["intents"]
-            == hikari.Intents.MESSAGE_CONTENT | hikari.Intents.GUILD_MESSAGES
+        assert options["intents"] == (
+            hikari.Intents.MESSAGE_CONTENT
+            | hikari.Intents.GUILD_MESSAGES
+            | hikari.Intents.GUILD_MESSAGE_REACTIONS
+            | hikari.Intents.GUILD_MESSAGE_TYPING
         )
         assert options["max_retries"] == 0
         assert (await adapter.health_check()).health == "healthy"
@@ -597,7 +600,10 @@ async def test_gateway_resume_and_rest_retry_over_loopback(monkeypatch):
                 assert await admitted.get() == "33"
             assert [record["op"] for record in handshakes] == [2, 6]
             assert handshakes[0]["d"]["intents"] == int(
-                hikari.Intents.GUILD_MESSAGES | hikari.Intents.MESSAGE_CONTENT
+                hikari.Intents.GUILD_MESSAGES
+                | hikari.Intents.MESSAGE_CONTENT
+                | hikari.Intents.GUILD_MESSAGE_REACTIONS
+                | hikari.Intents.GUILD_MESSAGE_TYPING
             )
             assert handshakes[1]["d"]["session_id"] == "fixture-session"
             assert handshakes[1]["d"]["seq"] == 3
@@ -879,5 +885,148 @@ async def test_typing_without_a_publish_sink_stays_silent(gateway):
                 member=SimpleNamespace(id=99, is_bot=True),
             )
         )
+    finally:
+        await adapter.stop()
+
+
+async def test_reaction_payload_reaches_rest_and_ingests_reaction_adds(gateway):
+    import hikari
+    from medre.core.events.canonical import NativeRef
+
+    bot, _ = gateway
+    ctx = context()
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(ctx)
+    try:
+        result = RenderingResult(
+            "source",
+            "discord_bridge",
+            "11",
+            {"reaction": "\U0001f44d", "reaction_target": "18446744073709551615"},
+        )
+        handoff = await adapter.deliver(result)
+        # The reaction attaches to its target in place: it reports no
+        # native message identity of its own.
+        assert handoff.native_message_id is None
+        assert handoff.native_channel_id == "11"
+        bot.rest.add_reaction.assert_awaited_once_with(
+            11, 18446744073709551615, "\U0001f44d"
+        )
+
+        # A vanished target refuses permanently before any submission.
+        vanished = hikari.NotFoundError("http://loopback", {}, b"gone")
+        bot.rest.add_reaction.side_effect = vanished
+        with pytest.raises(AdapterPermanentError, match="no longer exists"):
+            await adapter.deliver(result)
+        assert "secret" not in str(vanished)
+
+        bot.rest.add_reaction.side_effect = None
+        listen = bot.listeners[hikari.GuildReactionAddEvent]
+        await listen(
+            SimpleNamespace(
+                channel_id=11,
+                message_id=51,
+                user_id=73,
+                guild_id=42,
+                member=None,
+                emoji_name="\U0001f44d",
+                emoji_id=None,
+                is_animated=False,
+                is_burst=False,
+            )
+        )
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        event = ctx.admit_inbound.await_args.args[0]
+        assert event.event_kind == "message.reacted"
+        assert event.event_id.startswith("discord:discord_bridge:11:51:react:")
+        assert event.payload == {"key": "\U0001f44d"}
+        relation = event.relations[0]
+        assert relation.relation_type == "reaction"
+        assert relation.key == "\U0001f44d"
+        assert relation.target_native_ref == NativeRef("discord_bridge", "11", "51")
+        assert relation.target_event_id is None
+
+        # Deterministic identity: the same reaction maps to the same event.
+        again = SimpleNamespace(
+            channel_id=11,
+            message_id=51,
+            user_id=73,
+            guild_id=42,
+            member=None,
+            emoji_name="\U0001f44d",
+            emoji_id=None,
+            is_animated=False,
+            is_burst=False,
+        )
+        await listen(again)
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        # Redelivery maps onto the same deterministic id, so core's durable
+        # admission — not this admission mock — collapses it.
+        assert ctx.admit_inbound.await_args.args[0].event_id == event.event_id
+
+        # A custom emoji maps to its full token; members carry display names.
+        await listen(
+            SimpleNamespace(
+                channel_id=11,
+                message_id=52,
+                user_id=74,
+                guild_id=42,
+                member=SimpleNamespace(display_name="River", is_bot=False),
+                emoji_name="shake",
+                emoji_id=999,
+                is_animated=True,
+                is_burst=False,
+            )
+        )
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        event = ctx.admit_inbound.await_args.args[0]
+        assert event.payload == {"key": "<a:shake:999>"}
+        assert event.metadata.native.data["discord"]["author_name"] == "River"
+
+        # The relay bot's own reactions, other bots' reactions, and foreign
+        # channels stay silent.
+        await listen(
+            SimpleNamespace(
+                channel_id=11,
+                message_id=53,
+                user_id=99,
+                guild_id=42,
+                member=None,
+                emoji_name="\U0001f44d",
+                emoji_id=None,
+                is_animated=False,
+                is_burst=False,
+            )
+        )
+        await listen(
+            SimpleNamespace(
+                channel_id=11,
+                message_id=53,
+                user_id=77,
+                guild_id=42,
+                member=SimpleNamespace(display_name="Otherbot", is_bot=True),
+                emoji_name="\U0001f44d",
+                emoji_id=None,
+                is_animated=False,
+                is_burst=False,
+            )
+        )
+        await listen(
+            SimpleNamespace(
+                channel_id=12,
+                message_id=53,
+                user_id=73,
+                guild_id=42,
+                member=None,
+                emoji_name="\U0001f44d",
+                emoji_id=None,
+                is_animated=False,
+                is_burst=False,
+            )
+        )
+        assert ctx.admit_inbound.await_count == 3
     finally:
         await adapter.stop()

@@ -38,7 +38,7 @@ def context() -> AdapterContext:
 
 async def test_shared_declaration_flips_replies_native_for_both_adapters():
     assert CAPABILITIES.replies == "native"
-    assert CAPABILITIES.reactions == "unsupported"
+    assert CAPABILITIES.reactions == "native"
     assert CAPABILITIES.edits == "unsupported"
     assert CAPABILITIES.deletes == "unsupported"
     assert CAPABILITIES.typing is True
@@ -90,6 +90,21 @@ async def test_fake_delivers_the_native_reply_payload():
                     "discord_bridge",
                     SAMPLE_CHANNEL,
                     {"text": "hi", "bogus": 1},
+                )
+            )
+        with pytest.raises(AdapterPermanentError, match="unexpected"):
+            await fake.deliver(
+                RenderingResult(
+                    "source",
+                    "discord_bridge",
+                    SAMPLE_CHANNEL,
+                    {
+                        "text": "hi",
+                        "reply": "5",
+                        "reply_must_exist": False,
+                        "mentions_reply": False,
+                        "reaction_target": "6",
+                    },
                 )
             )
     finally:
@@ -193,5 +208,67 @@ async def test_fake_send_typing_mirrors_real_lifecycle_guards():
             await fake.send_typing(
                 TypingUpdate(TypingTarget("other_bridge", SAMPLE_CHANNEL), 10)
             )
+    finally:
+        await fake.stop()
+
+
+async def test_fake_delivers_the_native_reaction_payload_and_pins_the_flip():
+    assert CAPABILITIES.reactions == "native"
+    fake = FakeDiscordAdapter("discord_bridge")
+    await fake.start(context())
+    try:
+        handoff = await fake.deliver(
+            RenderingResult(
+                "source",
+                "discord_bridge",
+                SAMPLE_CHANNEL,
+                {"reaction": "\U0001f44d", "reaction_target": "18446744073709551615"},
+            )
+        )
+        # The reaction attaches to its target in place: it reports no native
+        # message identity of its own.
+        assert handoff.native_message_id is None
+        assert handoff.native_channel_id == SAMPLE_CHANNEL
+        assert handoff.confirmation_level == "remote_service"
+        # Keycap Unicode emoji are valid Discord reaction tokens; non-emoji
+        # script text is not.
+        keycap = await fake.deliver(
+            RenderingResult(
+                "source",
+                "discord_bridge",
+                SAMPLE_CHANNEL,
+                {
+                    "reaction": "1\ufe0f\u20e3",
+                    "reaction_target": "18446744073709551615",
+                },
+            )
+        )
+        assert keycap.native_message_id is None
+        for payload in (
+            {"reaction": "+1", "reaction_target": "5"},
+            {"reaction": "你好", "reaction_target": "5"},
+            {"reaction": "\U0001f44d", "reaction_target": "5", "text": "hi"},
+            {"reaction": "\U0001f44d"},
+            {"reaction_target": "5"},
+            {"text": "hi", "reaction_target": "5"},
+            {"reaction": "\U0001f44d", "reaction_target": "not-a-snowflake"},
+            {
+                "reaction": "\U0001f44d",
+                "reaction_target": "5",
+                "reply": "5",
+                "reply_must_exist": False,
+                "mentions_reply": False,
+            },
+            {
+                "reaction": "\U0001f44d",
+                "reaction_target": "5",
+                "reply_must_exist": False,
+            },
+            {"reaction": "\U0001f44d", "reaction_target": "5", "bogus": 1},
+        ):
+            with pytest.raises(AdapterPermanentError):
+                await fake.deliver(
+                    RenderingResult("source", "discord_bridge", SAMPLE_CHANNEL, payload)
+                )
     finally:
         await fake.stop()

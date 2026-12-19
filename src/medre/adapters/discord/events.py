@@ -1,5 +1,6 @@
 """Discord message identity and SDK-free canonical event mapping."""
 
+import hashlib
 from collections.abc import Mapping
 from datetime import datetime
 
@@ -85,6 +86,58 @@ def message_event(
             )
         ),
         source_native_ref=NativeRef(adapter_id, channel, message_id),
+    )
+
+
+def reaction_event(
+    adapter_id: str,
+    *,
+    channel: str,
+    message_id: str,
+    key: str,
+    timestamp: datetime,
+    guild_id: str,
+    author_id: str,
+    author_name: str | None = None,
+) -> CanonicalEvent:
+    """One reaction attached to a stored native message.
+
+    Discord reactions carry no event identity of their own, so the digest of
+    (actor, key) names one deterministic event per reaction state; Gateway
+    redelivery collapses onto it instead of admitting a second event.
+    """
+    digest = hashlib.sha256(f"{author_id}\0{key}".encode()).hexdigest()[:16]
+    native: dict[str, object] = {
+        "schema_version": 1,
+        "guild_id": guild_id,
+        "author_id": author_id,
+    }
+    if author_name:
+        native["author_name"] = author_name
+    return CanonicalEvent(
+        event_id=f"discord:{adapter_id}:{channel}:{message_id}:react:{digest}",
+        event_kind=EventKind.MESSAGE_REACTED,
+        schema_version=1,
+        timestamp=timestamp,
+        source_adapter=adapter_id,
+        source_transport_id="discord",
+        source_channel_id=channel,
+        parent_event_id=None,
+        lineage=(),
+        relations=(
+            EventRelation(
+                relation_type="reaction",
+                target_event_id=None,
+                target_native_ref=NativeRef(adapter_id, channel, message_id),
+                key=key,
+                fallback_text=None,
+            ),
+        ),
+        payload={"key": key},
+        metadata=EventMetadata(native=NativeMetadata(data={"discord": native})),
+        source_native_ref=NativeRef(
+            adapter_id, channel, f"{message_id}:react:{digest}"
+        ),
     )
 
 

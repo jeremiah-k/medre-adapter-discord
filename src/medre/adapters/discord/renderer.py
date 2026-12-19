@@ -39,6 +39,16 @@ budget-checked body remains the readable content — and the relation is
 represented so no inline reply prose is duplicated. An unresolved or
 wrong-scope target keeps the readable inline quote and reports
 ``fallback_applied="relation_reply"``.
+
+**Native reactions.** A ``message.reacted`` event whose single relation
+carries an explicit emoji key and a destination-scoped target renders
+``reaction`` (the key, verbatim) plus ``reaction_target`` and no body
+text: Discord attaches one emoji to the target message. Keys Discord
+cannot express (bare ASCII reaction codes such as ``+1`` or non-emoji
+script text), events of any other kind, unresolved or wrong-scope
+targets, extra relations, and the ``fallback_text`` strategy all keep
+the readable ``reacted <key> to <target>`` prose under
+``fallback_applied="relation_reaction"``.
 """
 
 from __future__ import annotations
@@ -46,14 +56,17 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Mapping, cast
 
 from medre.adapters.metadata import project_source_fields
-from medre.core.events import CanonicalEvent
+from medre.core.events import CanonicalEvent, EventKind, EventRelation
 from medre.core.rendering.attribution import (
     TRUNCATABLE_RELAY_LABELS,
     format_checked_relay_prefix,
     format_default_relay_prefix,
     resolve_relay_attribution,
 )
-from medre.core.rendering.relations import destination_native_message_id
+from medre.core.rendering.relations import (
+    destination_native_message_id,
+    reaction_key,
+)
 from medre.core.rendering.renderer import (
     FallbackApplied,
     RenderingContext,
@@ -67,6 +80,8 @@ from medre.core.rendering.text_helpers import (
     truncate_text,
     truncate_text_bytes,
 )
+
+from .adapter import is_discord_emoji_token
 
 if TYPE_CHECKING:
     from .config import DiscordConfig
@@ -133,7 +148,10 @@ class DiscordRenderer:
 
         # Under direct delivery one reply relation may resolve to a
         # destination-scoped native message ID; everything else keeps the
-        # composed inline relation prose.
+        # composed inline relation prose. A reaction renders natively only
+        # when it is the event's single relation and its target resolves in
+        # this destination: a reaction send carries no body text, so any
+        # other relation's readable context must keep the prose form.
         replies = [rel for rel in event.relations if rel.relation_type == "reply"]
         reply_relation = replies[0] if len(replies) == 1 else None
         native_reply_id: str | None = None
@@ -141,10 +159,37 @@ class DiscordRenderer:
             native_reply_id = destination_native_message_id(
                 reply_relation, target_adapter, ctx.target_channel
             )
+        # A reaction renders natively only when it is a reacted event's
+        # single relation and its target resolves in this destination: a
+        # reaction send carries no body text, so any other relation's or
+        # kind's readable context must keep the prose form.
+        native_reaction: tuple[EventRelation, str, str] | None = None
+        if (
+            not is_fallback
+            and native_reply_id is None
+            and ctx.target_channel
+            and event.event_kind == EventKind.MESSAGE_REACTED
+            and len(event.relations) == 1
+            and event.relations[0].relation_type == "reaction"
+        ):
+            relation = event.relations[0]
+            try:
+                key = reaction_key(relation)
+            except ValueError:
+                key = None
+            if key is not None and is_discord_emoji_token(key):
+                reaction_target = destination_native_message_id(
+                    relation, target_adapter, ctx.target_channel
+                )
+                if reaction_target is not None:
+                    native_reaction = (relation, reaction_target, key)
         represented = (
-            (reply_relation,)
-            if reply_relation is not None and native_reply_id is not None
-            else ()
+            *(
+                (reply_relation,)
+                if reply_relation is not None and native_reply_id is not None
+                else ()
+            ),
+            *(native_reaction[:1] if native_reaction is not None else ()),
         )
         if represented:
             text = compose_relation_text(
@@ -218,7 +263,12 @@ class DiscordRenderer:
         if has_body and len(text) <= len(rendered_prefix):
             raise ValueError("Discord text budget leaves no room for the message body")
 
-        content: dict[str, object] = {"text": text}
+        content: dict[str, object] = {}
+        if native_reaction is None:
+            content["text"] = text
+        else:
+            content["reaction"] = native_reaction[2]
+            content["reaction_target"] = native_reaction[1]
         if native_reply_id is not None:
             content["reply"] = native_reply_id
             content["reply_must_exist"] = False
@@ -226,6 +276,9 @@ class DiscordRenderer:
 
         metadata: dict[str, object] = {
             "renderer": self.name,
+            "discord_operation": (
+                "add_reaction" if native_reaction is not None else "create_message"
+            ),
             "original_length": original_length,
             "rendered_length": len(text),
             "max_text_chars": max_text_chars,
