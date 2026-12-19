@@ -1403,6 +1403,167 @@ async def test_mutation_payloads_reach_rest_and_ingest_updates_deletes(gateway):
         await adapter.stop()
 
 
+async def test_delete_reservation_releases_only_for_own_definite_failures(gateway):
+    import hikari
+    from hikari.internal import routes as hikari_routes
+
+    from medre.adapters.discord.session import DeleteNotSubmitted, DeleteRefused
+
+    bot, _ = gateway
+    ctx = context()
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(ctx)
+    try:
+        listen = bot.listeners[hikari.GuildMessageDeleteEvent]
+
+        async def drain():
+            async with asyncio.timeout(1):
+                await adapter._queue.join()
+
+        def deleted_event(message_id):
+            return ctx.admit_inbound.await_args.args[0]
+
+        # A preflight disconnection submitted nothing, so this attempt's
+        # reservation is released: a later foreign delete must be admitted.
+        bot.shards[0].is_connected = False
+        with pytest.raises(DeleteNotSubmitted, match="disconnected") as error:
+            await adapter.deliver(
+                RenderingResult("source", "discord_bridge", "11", {"delete": "58"})
+            )
+        assert error.value.retry_after_seconds is None
+        assert error.value.transient is True
+        bot.shards[0].is_connected = True
+        await listen(SimpleNamespace(channel_id=11, message_id=58, guild_id=42))
+        await drain()
+        assert deleted_event(58).event_id == "discord:discord_bridge:11:58:delete"
+
+        # A definitive rate-limit refusal carries the retry hint and also
+        # releases the reservation.
+        route = hikari_routes.Route("DELETE", "/channels/{channel}/messages/{message}")
+        bot.rest.delete_message.side_effect = hikari.RateLimitTooLongError(
+            route=hikari_routes.CompiledRoute("0", route, "/channels/11/messages/60"),
+            is_global=False,
+            retry_after=30.0,
+            max_retry_after=30.0,
+            reset_at=0.0,
+            limit=1,
+            period=1.0,
+        )
+        with pytest.raises(DeleteNotSubmitted, match="retry delay") as error:
+            await adapter.deliver(
+                RenderingResult("source", "discord_bridge", "11", {"delete": "60"})
+            )
+        assert error.value.retry_after_seconds == 30
+        bot.rest.delete_message.side_effect = None
+        await listen(SimpleNamespace(channel_id=11, message_id=60, guild_id=42))
+        await drain()
+        assert deleted_event(60).event_id == "discord:discord_bridge:11:60:delete"
+
+        # A foreign delete that lands before the refusal is swallowed by the
+        # pre-remembered mark — the documented echo-before-response loss
+        # window — while the refusal releases this attempt's reservation,
+        # so the same message admits again afterwards.
+        swallowed = ctx.admit_inbound.await_count
+
+        async def echo_then_refuse(channel, message_id):
+            await listen(SimpleNamespace(channel_id=11, message_id=57, guild_id=42))
+            raise hikari.ForbiddenError("http://loopback", {}, b"denied")
+
+        bot.rest.delete_message.side_effect = echo_then_refuse
+        with pytest.raises(DeleteRefused, match="rejected the delete"):
+            await adapter.deliver(
+                RenderingResult("source", "discord_bridge", "11", {"delete": "57"})
+            )
+        bot.rest.delete_message.side_effect = None
+        await drain()
+        assert ctx.admit_inbound.await_count == swallowed
+        await listen(SimpleNamespace(channel_id=11, message_id=57, guild_id=42))
+        await drain()
+        assert deleted_event(57).event_id == "discord:discord_bridge:11:57:delete"
+
+        # A failed delete of an already-marked target leaves the earlier
+        # reservation alone: the release covers this attempt's own mark,
+        # never a concurrent operation's.
+        await adapter.deliver(
+            RenderingResult("source", "discord_bridge", "11", {"delete": "61"})
+        )
+        bot.rest.delete_message.side_effect = hikari.ForbiddenError(
+            "http://loopback", {}, b"denied"
+        )
+        with pytest.raises(DeleteRefused, match="rejected the delete"):
+            await adapter.deliver(
+                RenderingResult("source", "discord_bridge", "11", {"delete": "61"})
+            )
+        bot.rest.delete_message.side_effect = None
+        retained = ctx.admit_inbound.await_count
+        await listen(SimpleNamespace(channel_id=11, message_id=61, guild_id=42))
+        await drain()
+        assert ctx.admit_inbound.await_count == retained
+
+        # An already-absent target keeps the mark: 404 holds the desired
+        # end state, so its echo stays suppressed.
+        bot.rest.delete_message.side_effect = hikari.NotFoundError(
+            "http://loopback", {}, b"gone"
+        )
+        await adapter.deliver(
+            RenderingResult("source", "discord_bridge", "11", {"delete": "59"})
+        )
+        bot.rest.delete_message.side_effect = None
+        retained = ctx.admit_inbound.await_count
+        await listen(SimpleNamespace(channel_id=11, message_id=59, guild_id=42))
+        await drain()
+        assert ctx.admit_inbound.await_count == retained
+    finally:
+        await adapter.stop()
+
+
+async def test_delete_echo_memory_evicts_its_oldest_reservations(gateway):
+    import hikari
+
+    from medre.adapters.discord.adapter import _RELAY_DELETE_MEMORY
+
+    bot, _ = gateway
+    ctx = context()
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(ctx)
+    try:
+        listen = bot.listeners[hikari.GuildMessageDeleteEvent]
+        base = 10_000
+        for offset in range(_RELAY_DELETE_MEMORY + 4):
+            await adapter.deliver(
+                RenderingResult(
+                    "source",
+                    "discord_bridge",
+                    "11",
+                    {"delete": str(base + offset)},
+                )
+            )
+        assert len(adapter._relay_deleted) == _RELAY_DELETE_MEMORY
+
+        # The oldest reservations were evicted: their foreign deletes admit.
+        await listen(SimpleNamespace(channel_id=11, message_id=base, guild_id=42))
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        assert ctx.admit_inbound.await_args.args[0].event_id == (
+            f"discord:discord_bridge:11:{base}:delete"
+        )
+
+        # The newest reservation survives eviction: its echo stays suppressed.
+        retained = ctx.admit_inbound.await_count
+        await listen(
+            SimpleNamespace(
+                channel_id=11,
+                message_id=base + _RELAY_DELETE_MEMORY + 3,
+                guild_id=42,
+            )
+        )
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        assert ctx.admit_inbound.await_count == retained
+    finally:
+        await adapter.stop()
+
+
 async def test_edit_retry_refusal_keeps_acceptance_unknown(gateway, monkeypatch):
     import hikari
 

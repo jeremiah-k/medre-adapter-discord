@@ -24,6 +24,16 @@ class DeleteRefused(AdapterPermanentError):
     """Discord answered a delete with a refusal, so nothing was removed."""
 
 
+class DeleteNotSubmitted(AdapterSendError):
+    """The delete never reached Discord, so nothing was submitted.
+
+    Raised for a disconnected Gateway and a definitive rate-limit refusal
+    before any REST submission. A caller may release this attempt's own
+    echo reservation: no request was made, and an earlier or concurrent
+    operation's reservation is not affected.
+    """
+
+
 def startup_reason(exc: Exception) -> str:
     if isinstance(exc, hikari.GatewayServerClosedConnectionError) and exc.code == 4014:
         return (
@@ -395,18 +405,22 @@ class DiscordSession:
         """Remove a message; an already-deleted target holds the end state.
 
         The delete keeps the target's native identity, so nothing is
-        returned for core to persist as an outbound ref.
+        returned for core to persist as an outbound ref. A disconnected
+        Gateway or a definitive rate-limit refusal raises
+        :class:`DeleteNotSubmitted` before any REST submission, so the
+        caller can release its own echo reservation without touching an
+        earlier one.
         """
         if not self._ready or not self.connected:
-            raise AdapterSendError("Discord Gateway is disconnected")
+            raise DeleteNotSubmitted("Discord Gateway is disconnected")
         try:
             async with asyncio.timeout(SEND_TIMEOUT):
                 await self.bot.rest.delete_message(channel, int(message_id))
         except hikari.NotFoundError:
             pass
         except hikari.RateLimitTooLongError as exc:
-            raise AdapterSendError(
-                "Discord requested a retry delay",
+            raise DeleteNotSubmitted(
+                "Discord requested a retry delay before the delete",
                 retry_after_seconds=exc.retry_after,
             ) from None
         except hikari.ClientHTTPResponseError:

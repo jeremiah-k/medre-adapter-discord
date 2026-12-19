@@ -634,7 +634,7 @@ class DiscordAdapter(AdapterContract):
             text = None
         if self._session is None or not self._accepting:
             raise AdapterSendError("Discord session is unavailable")
-        from .session import DeleteRefused
+        from .session import DeleteNotSubmitted, DeleteRefused
 
         provenance = result.attempt_provenance
         ctx = self.ctx
@@ -662,15 +662,18 @@ class DiscordAdapter(AdapterContract):
                 # A delete the relay performed itself echoes back as a
                 # Gateway event without an author; remember the target before
                 # the call, because the echo can arrive before the HTTP
-                # response does.
+                # response does. Only a definite non-submission or refusal
+                # releases the reservation, and only when this attempt
+                # placed it: an earlier mark for the same target stays, so
+                # a concurrent or past operation's echo suppression is
+                # never cleared from under it.
+                reserved_by_this_attempt = operation.target not in self._relay_deleted
                 self._remember_relay_delete(operation.target)
                 try:
                     await self._session.delete_message(channel, operation.target)
-                except DeleteRefused:
-                    # Discord refused and nothing was removed; a later delete
-                    # of the same message by another actor must still be
-                    # admitted as a canonical deleted event.
-                    self._forget_relay_delete(operation.target)
+                except (DeleteNotSubmitted, DeleteRefused):
+                    if reserved_by_this_attempt:
+                        self._forget_relay_delete(operation.target)
                     raise
                 native_id = None
             else:
