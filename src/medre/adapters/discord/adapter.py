@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import json
 import re
+import time
 import unicodedata
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -50,9 +51,13 @@ TYPING_PULSE_SECONDS = 10.0
 
 # Reaction removals are remembered so a member re-adding the same emoji mints
 # a new event identity while a replayed addition collapses onto the original;
-# the memory is bounded and not persisted, like the delete memory. Eviction
-# folds the evicted count into a shared floor, so a removal re-observed after
-# eviction resumes above every identity the pair already used.
+# the memory is bounded and not persisted, like the delete memory. Identity
+# scope is the cleared-or-evicted scope itself — a message a moderator
+# cleared, or the emoji a per-emoji clear ended or whose removal record
+# evicted — so an unrelated clear or eviction elsewhere never mints an
+# untouched reaction a new identity. The scopes and their floors are bounded
+# too; their overflow folds into the process floor, which every default
+# reads from and which starts above every epoch an earlier process issued.
 _REACTION_EPOCH_MEMORY = 256
 
 # A native relation target is a positive Discord snowflake; anything else is a
@@ -409,11 +414,21 @@ class DiscordAdapter(AdapterContract):
         # be that request's echo, so it waits for the claims to settle
         # instead of being discarded outright.
         self._held_deletes: dict[str, tuple[str, str, datetime]] = {}
+        # Removal records: (channel, message, user, occurrence) -> the next
+        # epoch that occurrence's addition reads. An occurrence is a Unicode
+        # sequence or a custom emoji id, rename-stable.
         self._reaction_epochs: dict[tuple[str, str, str, str], int] = {}
-        # The floor every absent epoch entry reads from; eviction raises it
-        # past the evicted count so forgotten removals never re-issue an
-        # identity their pair already used.
-        self._reaction_epoch_floor = 0
+        # The floor per identity scope: (channel, message, occurrence), with
+        # "" as the whole-message scope a moderator clear advances and the
+        # occurrence scope a per-emoji clear or an evicted removal record
+        # advances. Absent entries read the process floor.
+        self._reaction_scoped_floors: dict[tuple[str, str, str], int] = {}
+        # The process floor every default reads from, seeded past every
+        # epoch an earlier process issued: a restart forgets the records
+        # and scopes, so the seed is what keeps a re-addition after a
+        # restart from re-issuing an identity durable deduplication
+        # already holds.
+        self._reaction_epoch_floor = time.time_ns()
         self._edit_gates: dict[tuple[int, str], _EditGate] = {}
 
     async def start(self, ctx: AdapterContext) -> None:
@@ -438,6 +453,7 @@ class DiscordAdapter(AdapterContract):
                 on_reaction=self._on_reaction,
                 on_reaction_removed=self._on_reaction_removed,
                 on_reactions_cleared=self._on_reactions_cleared,
+                on_reactions_cleared_emoji=self._on_reactions_cleared_emoji,
                 on_edit=self._on_edit,
                 on_delete=self._on_delete,
             )
@@ -649,46 +665,98 @@ class DiscordAdapter(AdapterContract):
         )
         self._admit(event)
 
-    @staticmethod
-    def _reaction_epoch_token(token: str) -> str:
-        # MESSAGE_REACTION_REMOVE omits the mention's leading bracket and
-        # the animated flag, so removal keys normalize both custom mention
-        # forms to the removal shape and pair with any addition of the same
-        # emoji.
-        if token.startswith("<a:"):
-            return token[3:]
-        if token.startswith("<:"):
-            return token[1:]
-        return token
+    def _default_reaction_epoch(
+        self, channel: str, message_id: str, occurrence: str
+    ) -> int:
+        """The epoch an unrecorded occurrence on this message reads.
+
+        An untouched reaction defaults to its message's stable scopes, so
+        an unrelated clear or eviction elsewhere never mints it a new
+        identity; a scope a clear or eviction advanced defaults above
+        every identity that scope ended.
+        """
+        return max(
+            self._reaction_epoch_floor,
+            self._reaction_scoped_floors.get((channel, message_id, ""), 0),
+            self._reaction_scoped_floors.get((channel, message_id, occurrence), 0),
+        )
 
     def _on_reaction_removed(
-        self, channel: str, message_id: str, user_id: str, token: str
+        self, channel: str, message_id: str, user_id: str, occurrence: str
     ) -> None:
         """Record one removal as the next same-emoji addition's new identity."""
-        key = (channel, message_id, user_id, self._reaction_epoch_token(token))
-        count = self._reaction_epochs.pop(key, self._reaction_epoch_floor)
+        key = (channel, message_id, user_id, occurrence)
+        count = self._reaction_epochs.pop(
+            key, self._default_reaction_epoch(channel, message_id, occurrence)
+        )
         self._reaction_epochs[key] = count + 1
         while len(self._reaction_epochs) > _REACTION_EPOCH_MEMORY:
             oldest = next(iter(self._reaction_epochs))
-            evicted = self._reaction_epochs.pop(oldest)
-            if evicted >= self._reaction_epoch_floor:
-                self._reaction_epoch_floor = evicted + 1
+            count = self._reaction_epochs.pop(oldest)
+            # The evicted pair's own emoji scope resumes above every
+            # identity it used; other emoji on the message keep theirs.
+            scope = (oldest[0], oldest[1], oldest[3])
+            floor = self._reaction_scoped_floors.get(scope, 0)
+            if count > floor:
+                self._reaction_scoped_floors[scope] = count
+        while len(self._reaction_scoped_floors) > _REACTION_EPOCH_MEMORY:
+            oldest_scope = next(iter(self._reaction_scoped_floors))
+            floor = self._reaction_scoped_floors.pop(oldest_scope)
+            # The scoped floors themselves are bounded; their overflow
+            # folds into the process floor, which stays above every
+            # identity the folded scopes ended.
+            if floor > self._reaction_epoch_floor:
+                self._reaction_epoch_floor = floor
 
     def _on_reactions_cleared(self, channel: str, message_id: str) -> None:
         """End every reaction occurrence on a message a moderator cleared.
 
-        The tracked occurrences fold into the shared floor and the floor
-        itself advances, so a member re-adding any emoji afterwards mints
-        an identity no earlier addition used — a tracked pair through its
-        folded count, an untracked one through the floor advance alone.
-        No canonical removal is published for the clear.
+        The cleared message's records and emoji scopes fold into its own
+        message scope and that scope advances, so a member re-adding any
+        emoji afterwards mints an identity no earlier addition used — a
+        tracked pair through its folded count, an untracked one through
+        the scope advance alone. Reactions on other messages keep their
+        identities: their scopes never move. No canonical removal is
+        published for the clear.
         """
+        base = self._reaction_scoped_floors.get(
+            (channel, message_id, ""), self._reaction_epoch_floor
+        )
         prefix = (channel, message_id)
         for key in [k for k in self._reaction_epochs if k[:2] == prefix]:
-            evicted = self._reaction_epochs.pop(key)
-            if evicted >= self._reaction_epoch_floor:
-                self._reaction_epoch_floor = evicted + 1
-        self._reaction_epoch_floor += 1
+            count = self._reaction_epochs.pop(key)
+            if count > base:
+                base = count
+        for key in [
+            k for k in self._reaction_scoped_floors if k[:2] == prefix and k[2] != ""
+        ]:
+            floor = self._reaction_scoped_floors.pop(key)
+            if floor > base:
+                base = floor
+        self._reaction_scoped_floors[(channel, message_id, "")] = base + 1
+
+    def _on_reactions_cleared_emoji(
+        self, channel: str, message_id: str, occurrence: str
+    ) -> None:
+        """End the occurrences of one emoji a moderator cleared.
+
+        Only the cleared emoji's own scope advances: occurrences of other
+        emoji on the message keep their identities, so their unchanged
+        additions still replay onto their own events. No canonical removal
+        is published for the clear.
+        """
+        # The scope resumes past the default its additions actually read —
+        # the message scope included — or the advance would not move the
+        # re-addition's identity at all.
+        base = self._default_reaction_epoch(channel, message_id, occurrence)
+        prefix = (channel, message_id)
+        for key in [
+            k for k in self._reaction_epochs if k[:2] == prefix and k[3] == occurrence
+        ]:
+            count = self._reaction_epochs.pop(key)
+            if count > base:
+                base = count
+        self._reaction_scoped_floors[(channel, message_id, occurrence)] = base + 1
 
     def _on_reaction(
         self,
@@ -698,13 +766,14 @@ class DiscordAdapter(AdapterContract):
         author_name: str | None,
         guild_id: str,
         key: str,
+        occurrence: str,
     ) -> None:
         """Map one native reaction add onto its canonical reacted event."""
         if not self._accepting or self.ctx is None:
             return
         epoch = self._reaction_epochs.get(
-            (channel, message_id, user_id, self._reaction_epoch_token(key)),
-            self._reaction_epoch_floor,
+            (channel, message_id, user_id, occurrence),
+            self._default_reaction_epoch(channel, message_id, occurrence),
         )
         event = reaction_event(
             self.adapter_id,
