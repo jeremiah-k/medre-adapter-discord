@@ -1076,6 +1076,10 @@ async def test_reaction_payload_reaches_rest_and_ingests_reaction_adds(gateway):
                 is_burst=False,
             )
         )
+        # Drain the queue before counting: a regressed enqueue is asynchronous
+        # and can land after the listens return.
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
         assert ctx.admit_inbound.await_count == 3
     finally:
         await adapter.stop()
