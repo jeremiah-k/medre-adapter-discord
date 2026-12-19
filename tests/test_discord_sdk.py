@@ -2790,6 +2790,61 @@ async def test_reaction_identity_after_a_restart_stays_out_of_the_dedup_range(
         await adapter.stop()
 
 
+async def test_rate_limit_refusal_before_submission_stays_reclaimable(gateway):
+    """A rate-limit refusal never seals the delivery as terminal.
+
+    The SDK is configured never to wait a rate limit out in place, so its
+    refusal surfaces before any request can leave and maps to a transient
+    error carrying retry_after. No terminal feedback is reported: the
+    attempt stays reclaimable, and a task cancelled in the window the
+    in-place wait used to occupy never commits unknown acceptance over a
+    request that never left.
+    """
+    import hikari
+    from hikari.internal import routes as hikari_routes
+    from medre.core.contracts import AdapterSendError
+    from medre.core.events.delivery import DeliveryAttemptProvenance
+
+    bot, options = gateway
+    ctx = context()
+    ctx.report_delivery_feedback = AsyncMock(return_value="committed")
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(ctx)
+    # The SDK is constructed never to wait a rate limit out in place: the
+    # zero maximum is what keeps every rate limit on the immediate-refusal
+    # path instead of an in-place wait a cancellation could land in.
+    assert options["max_rate_limit"] == 0.0
+    try:
+        route = hikari_routes.Route("POST", "/channels/{channel}/messages")
+        refused = hikari.RateLimitTooLongError(
+            route=hikari_routes.CompiledRoute("0", route, "/channels/11/messages"),
+            is_global=False,
+            retry_after=30.0,
+            max_retry_after=0.0,
+            reset_at=0.0,
+            limit=1,
+            period=1.0,
+        )
+        bot.rest.create_message.side_effect = refused
+        provenance = DeliveryAttemptProvenance(
+            "source", "plan", "discord_bridge", "11", "outbox", 1, "live"
+        )
+        result = RenderingResult(
+            "source",
+            "discord_bridge",
+            "11",
+            {"text": "hello"},
+            attempt_provenance=provenance,
+        )
+        with pytest.raises(AdapterSendError) as error:
+            await adapter.deliver(result)
+        assert error.value.retry_after_seconds == 30
+        # Nothing was sealed: the attempt stays reclaimable.
+        ctx.report_delivery_feedback.assert_not_awaited()
+    finally:
+        await adapter.stop()
+
+
 async def test_edit_identity_and_stale_boundary(gateway):
     import hikari
 

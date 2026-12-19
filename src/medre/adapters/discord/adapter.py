@@ -1020,6 +1020,11 @@ class DiscordAdapter(AdapterContract):
             # Core accepts exact-attempt terminal feedback while in_progress.
             # A cancellation before the request left keeps the attempt
             # reclaimable: nothing landed, so core's own recovery owns it.
+            # The SDK is configured never to wait out a rate limit in
+            # place, so its calls have no in-place pre-submission wait for
+            # a cancellation to land in; a cancellation inside the wire
+            # setup itself is indistinguishable from one after submission
+            # and stays sealed here.
             if submitted and provenance is not None and sink is not None:
                 try:
                     async with asyncio.timeout(1.0):

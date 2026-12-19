@@ -15,7 +15,14 @@ from .config import DiscordConfig, parse_channel
 
 START_TIMEOUT = 20
 SEND_TIMEOUT = 8
-RATE_LIMIT_WAIT = 3
+# The maximum in-place rate-limit wait is zero: hikari would otherwise
+# sleep inside the REST call before any request leaves, and a delivery
+# task cancelled during that wait can only seal unknown acceptance over a
+# submission that never happened. A zero maximum makes every rate limit
+# surface at once as RateLimitTooLongError — raised before the wire, and
+# mapped to a transient error carrying retry_after so core reschedules
+# the attempt instead.
+RATE_LIMIT_WAIT = 0.0
 REST_RETRY_DELAY = 1.0
 RETRYABLE_HTTP_STATUSES = frozenset((500, 502, 503, 504))
 
