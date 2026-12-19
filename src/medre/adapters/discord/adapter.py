@@ -302,6 +302,20 @@ def validate_native_payload(payload: dict[str, object]) -> NativeOperation | Non
     return NativeOperation("reaction", target, key=key)
 
 
+def validate_text_body(text: object) -> None:
+    """Refuse a body that cannot serve as a Discord text message.
+
+    Shared by the real adapter and the offline fake so an edit-specific
+    change can never make the fake accept a payload the real adapter
+    rejects. Text rules are SDK-free by design.
+    """
+    limit = CAPABILITIES.max_text_chars
+    if not isinstance(text, str) or not text.strip() or (limit and len(text) > limit):
+        raise AdapterPermanentError(
+            "Discord requires one nonempty text message of at most 2000 characters"
+        )
+
+
 def validate_mutation_target(payload: dict[str, object], op: str) -> NativeOperation:
     """Validate one edit/delete target; the payload carries no other keys."""
     target = snowflake_target(payload.get(op))
@@ -747,15 +761,7 @@ class DiscordAdapter(AdapterContract):
         operation = validate_native_payload(result.payload)
         text = result.payload.get("text")
         if operation is None or operation.kind in ("reply", "edit"):
-            limit = CAPABILITIES.max_text_chars
-            if (
-                not isinstance(text, str)
-                or not text.strip()
-                or (limit and len(text) > limit)
-            ):
-                raise AdapterPermanentError(
-                    "Discord requires one nonempty text message of at most 2000 characters"
-                )
+            validate_text_body(text)
         else:
             text = None
         if self._session is None or not self._accepting:

@@ -17,7 +17,11 @@ from medre.core.events.canonical import CanonicalEvent
 from medre.core.events.kinds import EventKind
 from medre.core.rendering.renderer import RenderingResult
 
-from .adapter import validate_destination, validate_native_payload
+from .adapter import (
+    validate_destination,
+    validate_native_payload,
+    validate_text_body,
+)
 from .config import SAMPLE_CHANNEL
 from .events import fake_event
 from .profile import CAPABILITIES, VERSION
@@ -112,15 +116,7 @@ class FakeDiscordAdapter(AdapterContract):
         operation = validate_native_payload(result.payload)
         text = result.payload.get("text")
         if operation is None or operation.kind in ("reply", "edit"):
-            limit = CAPABILITIES.max_text_chars
-            if (
-                not isinstance(text, str)
-                or not text.strip()
-                or (limit and len(text) > limit)
-            ):
-                raise AdapterPermanentError(
-                    "Discord requires one nonempty text message of at most 2000 characters"
-                )
+            validate_text_body(text)
         # A native reaction, edit, or delete leaves its target in place and
         # mints no new native message identity; text-bearing sends mint
         # fresh ids that round-trip as targets.
