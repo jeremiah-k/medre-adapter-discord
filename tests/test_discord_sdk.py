@@ -1615,6 +1615,80 @@ async def test_hikari_rest_rate_limit_records_reach_diagnostics_sanitized(
         await adapter.stop()
 
 
+async def test_loopback_rest_run_carries_no_payload_records(gateway, caplog):
+    import logging
+
+    import hikari
+    from aiohttp import web
+    from hikari.impl import config as hikari_config
+    from hikari.impl import entity_factory as hikari_entity_factory
+    from hikari.impl import rest as hikari_rest_impl
+    from hikari.internal import ux as hikari_ux
+
+    from medre.adapters.discord.session import _RestLogSanitizer
+
+    bot, _ = gateway
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(context())
+    client = None
+    runner = web.AppRunner(web.Application())
+    try:
+        rest_logger = logging.getLogger("hikari.rest")
+        assert any(isinstance(f, _RestLogSanitizer) for f in rest_logger.filters)
+
+        async def refuse(request):
+            assert await request.json() == {
+                "content": "example-secret-body",
+                "allowed_mentions": {"parse": []},
+            }
+            return web.json_response(
+                {
+                    "retry_after": 86400.0,
+                    "global": False,
+                    "message": "example-secret-body",
+                },
+                status=429,
+            )
+
+        runner.app.router.add_route("*", "/{tail:.*}", refuse)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = runner.addresses[0][1]
+
+        # A real REST client over loopback exercises the actual HTTP
+        # logging path: the edit body rides the TRACE request record and
+        # Discord's 429 message rides the TRACE response record and the
+        # rate-limit warning.
+        client = hikari_rest_impl.RESTClientImpl(
+            cache=None,
+            entity_factory=hikari_entity_factory.EntityFactoryImpl(app=None),
+            executor=None,
+            http_settings=hikari_config.HTTPSettings(),
+            proxy_settings=hikari_config.ProxySettings(),
+            token="example-secret-token",
+            token_type="Bot",
+            rest_url=f"http://127.0.0.1:{port}",
+        )
+        client.start()
+        with caplog.at_level(hikari_ux.TRACE, logger="hikari.rest"):
+            with pytest.raises(hikari.RateLimitTooLongError):
+                await client.edit_message(
+                    11, 18446744073709551615, "example-secret-body"
+                )
+        text = caplog.text
+        # The payload-bearing TRACE records are dropped and the rate-limit
+        # warning is rewritten to the operational fact: no Discord payload
+        # text reaches diagnostics.
+        assert "example-secret-body" not in text
+        assert "rate limited a REST request" in text
+    finally:
+        if client is not None and client.is_alive:
+            await client.close()
+        await runner.cleanup()
+        await adapter.stop()
+
+
 async def test_delete_echo_memory_evicts_its_oldest_reservations(gateway):
     import hikari
 
