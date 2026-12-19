@@ -114,6 +114,18 @@ deletion arriving after eviction or a restart is admitted normally, and
 a foreign deletion of the same message that arrives while the relay's
 own delete request is still unanswered is suppressed as an echo.
 
+An edit is identified by its edit instant and its exact replacement
+body, so redelivered identical edits collapse and distinct bodies
+become distinct events. When upgrading a deployment across this change,
+run one clean handover: stop the old adapter's intake, drain its
+durable work, then start a single fresh Gateway session with a
+synchronized clock and no overlapping consumers or raw update replay.
+Stored history stays untouched and keeps its stored IDs; a fresh decode
+of a pre-upgrade Gateway update can admit one more entry per distinct
+new ID, and repeats dedupe. An A→B→A sequence inside one edit instant
+still collapses onto the last body: Discord provides no transition
+identity that could separate the edits.
+
 ## Optional: a worked Matrix example
 
 [`examples/matrix-discord.yaml`](../examples/matrix-discord.yaml) pairs a

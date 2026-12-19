@@ -1,7 +1,8 @@
 import asyncio
+import hashlib
 import logging
 import traceback
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -1191,9 +1192,13 @@ async def test_mutation_payloads_reach_rest_and_ingest_updates_deletes(gateway):
             await adapter._queue.join()
         event = ctx.admit_inbound.await_args.args[0]
         assert event.event_kind == "message.edited"
-        assert event.event_id == (
-            f"discord:discord_bridge:11:51:edit:{edited_at.isoformat()}"
-        )
+        # The identity binds the supplied instant and the exact replacement
+        # body through a digest scoped to the event's own prefix.
+        identity_prefix = f"discord:discord_bridge:11:51:edit:{edited_at.isoformat()}"
+        identity_digest = hashlib.sha256(
+            identity_prefix.encode("utf-8") + b"\x00" + b"Edited body"
+        ).hexdigest()[:32]
+        assert event.event_id == f"{identity_prefix}:{identity_digest}"
         assert event.payload == {"text": "Edited body"}
         assert event.relations[0].relation_type == "edit"
         assert event.relations[0].target_native_ref == NativeRef(
@@ -1637,6 +1642,72 @@ async def test_same_target_edits_serialize_their_rest_attempts(gateway, monkeypa
         assert sequence == ["begin:A", "begin:A", "ok:A", "begin:B", "ok:B"]
         # The waiter-counted gate entry pruned itself once both edits left.
         assert adapter._edit_gates == {}
+    finally:
+        await adapter.stop()
+
+
+async def test_edit_identity_and_stale_boundary(gateway):
+    import hikari
+
+    bot, _ = gateway
+    ctx = context()
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(ctx)
+    try:
+        listen = bot.listeners[hikari.GuildMessageUpdateEvent]
+
+        def update_for(edited_at, text="Edited body"):
+            return SimpleNamespace(
+                channel_id=11,
+                message_id=51,
+                guild_id=42,
+                is_bot=False,
+                is_webhook=False,
+                content=text,
+                author=SimpleNamespace(id=73, display_name="Example sender"),
+                message=SimpleNamespace(
+                    timestamp=datetime.now(UTC),
+                    edited_timestamp=edited_at,
+                    member=None,
+                    author=SimpleNamespace(id=73, display_name="Example sender"),
+                    content=text,
+                ),
+            )
+
+        async def drain():
+            async with asyncio.timeout(1):
+                await adapter._queue.join()
+
+        instant = (datetime.now(UTC) + timedelta(minutes=5)).replace(microsecond=0)
+        # Equivalent UTC offset spellings of one instant decode to one
+        # identity: the isoformat string, not the tzinfo object, is the key.
+        await listen(update_for(instant.astimezone(UTC)))
+        await drain()
+        identity = ctx.admit_inbound.await_args.args[0].event_id
+        await listen(update_for(instant.astimezone(timezone(timedelta(hours=0)))))
+        await drain()
+        assert ctx.admit_inbound.await_args.args[0].event_id == identity
+
+        # A distinct instant is a distinct identity even for the same body.
+        await listen(update_for(instant + timedelta(seconds=1)))
+        await drain()
+        assert ctx.admit_inbound.await_args.args[0].event_id != identity
+
+        # The stale boundary drops events predating the adapter's start
+        # bucket but admits one inside it: a live edit within the startup
+        # instant is not backlog.
+        start = adapter._start_time
+        granularity = adapter._event_timestamp_granularity_us
+        bucket_start = start.replace(
+            microsecond=(start.microsecond // granularity) * granularity
+        )
+        await listen(update_for(bucket_start))
+        await drain()
+        admitted = ctx.admit_inbound.await_count
+        assert ctx.admit_inbound.await_args.args[0].event_kind == "message.edited"
+        await listen(update_for(bucket_start - timedelta(milliseconds=1)))
+        await drain()
+        assert ctx.admit_inbound.await_count == admitted
     finally:
         await adapter.stop()
 

@@ -200,6 +200,131 @@ async def test_durable_admission_creates_the_edit_without_a_native_ref(tmp_path)
         await store.close()
 
 
+async def test_edit_identity_splits_same_time_bodies_and_migrates_legacy_rows(
+    tmp_path,
+):
+    """Edit identity binds the instant plus the exact replacement body.
+
+    Same-instant identical redelivery collapses onto one event, a distinct
+    body at the same instant becomes a second event, the original native
+    triple keeps resolving to the message alone, and a pre-change
+    timestamp-only row admits the same raw update once more under its new
+    identity — once, with both stored IDs unchanged afterwards.
+    """
+    db_path = str(tmp_path / "edit-identity.db")
+    instant = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
+
+    def edit_for(text: str):
+        return edit_event(
+            "discord_bridge",
+            channel="11",
+            message_id="51",
+            text=text,
+            timestamp=instant,
+            guild_id="42",
+            author_id="73",
+        )
+
+    store = SQLiteStorage(db_path)
+    await store.initialize()
+    try:
+        message = message_event(
+            "discord_bridge",
+            channel="11",
+            message_id="51",
+            text="Original body",
+            timestamp=datetime(2026, 12, 19, 11, 0, tzinfo=UTC),
+            guild_id="42",
+            author_id="73",
+            author_name="Example sender",
+        )
+        ref = message.source_native_ref
+        assert ref is not None
+        message_ref = NativeMessageRef(
+            id=f"nref-inbound-{uuid.uuid4()}",
+            event_id=message.event_id,
+            adapter=ref.adapter,
+            native_channel_id=ref.native_channel_id,
+            native_message_id=ref.native_message_id,
+            native_thread_id=ref.native_thread_id,
+            native_relation_id=None,
+            direction="inbound",
+        )
+        admitted = await store.admit_ingress(message, message_ref, "live")
+        assert admitted.created is True
+
+        body_a = edit_for("Body A")
+        first = await store.admit_ingress(body_a, body_a.source_native_ref, "live")
+        assert first.created is True
+        # Identical redelivery of the same edit collapses onto one event.
+        repeat = await store.admit_ingress(body_a, body_a.source_native_ref, "live")
+        assert repeat.created is False
+        assert repeat.event_id == body_a.event_id
+
+        # A distinct body at the same instant is a distinct event.
+        body_b = edit_for("Body B")
+        assert body_b.event_id != body_a.event_id
+        second = await store.admit_ingress(body_b, body_b.source_native_ref, "live")
+        assert second.created is True
+
+        # The original native triple still resolves uniquely to the message.
+        again = await store.admit_ingress(message, message_ref, "live")
+        assert again.created is False
+        assert again.event_id == message.event_id
+    finally:
+        await store.close()
+
+    store = SQLiteStorage(db_path)
+    await store.initialize()
+    try:
+        redelivered = await store.admit_ingress(
+            body_b, body_b.source_native_ref, "live"
+        )
+        assert redelivered.created is False
+        assert redelivered.event_id == body_b.event_id
+    finally:
+        await store.close()
+
+    # A pre-change decoder wrote timestamp-only ids; seed one such row in
+    # its own store, as a deployment upgraded mid-flight would carry.
+    legacy_db = str(tmp_path / "edit-legacy.db")
+    legacy = replace_event(
+        body_a,
+        event_id=f"discord:discord_bridge:11:51:edit:{instant.isoformat()}",
+    )
+    store = SQLiteStorage(legacy_db)
+    await store.initialize()
+    try:
+        seeded = await store.admit_ingress(legacy, None, "live")
+        assert seeded.created is True
+        assert seeded.event_id == legacy.event_id
+    finally:
+        await store.close()
+
+    # Reopening on the current decoder, the same raw update admits once
+    # more under its new identity, its repeat dedupes, and neither stored
+    # ID changes.
+    store = SQLiteStorage(legacy_db)
+    await store.initialize()
+    try:
+        migrated = await store.admit_ingress(body_a, body_a.source_native_ref, "live")
+        assert migrated.created is True
+        assert migrated.event_id == body_a.event_id
+        assert migrated.event_id != legacy.event_id
+
+        migrated_repeat = await store.admit_ingress(
+            body_a, body_a.source_native_ref, "live"
+        )
+        assert migrated_repeat.created is False
+        assert migrated_repeat.event_id == body_a.event_id
+
+        legacy_repeat = await store.admit_ingress(legacy, None, "live")
+        assert legacy_repeat.created is False
+        assert legacy_repeat.event_id == legacy.event_id
+    finally:
+        await store.close()
+
+
 async def test_fake_produced_id_round_trips_as_a_native_reply_target():
     fake = FakeDiscordAdapter("discord_bridge")
     await fake.start(context())

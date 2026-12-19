@@ -154,15 +154,23 @@ def edit_event(
 ) -> CanonicalEvent:
     """One content edit of a stored native message.
 
-    The edited-at instant names the deterministic event identity, so
-    Gateway redelivery of the same edit collapses onto one event while
-    distinct edits of one message stay distinct events. Two distinct-body
-    edits inside the same instant do still collapse onto one identity:
-    the known Q8.1 defect, deferred to a later train. The edit mints no
-    native ref of its own: the (adapter, channel, message) triple must
-    keep binding uniquely to the original message event, and nothing in
-    the Gateway can address an edit instance natively.
+    The edited-at instant plus the exact replacement body name the
+    deterministic event identity, so Gateway redelivery of the same edit
+    collapses onto one event, distinct bodies inside one instant become
+    distinct events, and identical redelivered bodies stay collapsed.
+    Without a provider transition identity, an A→B→A sequence inside one
+    instant is intrinsically ambiguous and still collapses onto the last
+    body. The edit mints no native ref of its own: the (adapter, channel,
+    message) triple must keep binding uniquely to the original message
+    event, and nothing in the Gateway can address an edit instance
+    natively.
     """
+    prefix = f"discord:{adapter_id}:{channel}:{message_id}:edit:{timestamp.isoformat()}"
+    # The digest is scoped to this event's own prefix, so repeated short
+    # texts never share a global fingerprint; it is not secrecy.
+    digest = hashlib.sha256(
+        prefix.encode("utf-8") + b"\x00" + text.encode("utf-8")
+    ).hexdigest()[:32]
     native: dict[str, object] = {
         "schema_version": 1,
         "guild_id": guild_id,
@@ -171,7 +179,7 @@ def edit_event(
     if author_name:
         native["author_name"] = author_name
     return CanonicalEvent(
-        event_id=f"discord:{adapter_id}:{channel}:{message_id}:edit:{timestamp.isoformat()}",
+        event_id=f"{prefix}:{digest}",
         event_kind=EventKind.MESSAGE_EDITED,
         schema_version=1,
         timestamp=timestamp,
