@@ -289,6 +289,8 @@ async def test_unrenderable_reaction_key_keeps_readable_prose(renderer):
         "\U0001f1fa",  # one regional indicator is an incomplete flag pair
         "\U0001f1fa\U0001f1f8\U0001f1f4\U0001f1f7",  # two flags are two emoji
         "\U0001f1fa\U0001f1f8\U0001f44d",  # a flag and a symbol are two emoji
+        "\U0001f600\u20e3",  # a keycap mark completes only a keycap base
+        "1\u20e3",  # the keycap sequence needs its variation selector too
     ],
 )
 async def test_multi_emoji_keys_keep_readable_prose(renderer, key):

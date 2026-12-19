@@ -229,9 +229,12 @@ def is_discord_emoji_token(key: object) -> bool:
             if not has_symbol:
                 return False
             joined = True
-        elif char in ("\ufe0f", "\u20e3"):
+        elif char == "\ufe0f":
             joined = False
         else:
+            # An enclosing keycap completes only the ASCII-base keycap
+            # sequence above; beside any other base it is punctuation
+            # bytes, not a reaction, and the token keeps its prose form.
             return False
         index += 1
     return has_symbol and not joined and not flag_open
