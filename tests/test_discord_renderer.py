@@ -467,6 +467,68 @@ async def test_edit_budget_that_fits_prefix_and_body_drops_only_the_prose(render
     assert result.metadata["truncated"] is False
 
 
+async def test_edit_byte_budget_that_fits_prefix_and_body_drops_only_the_prose(
+    renderer,
+):
+    # The byte budget decides the prose drop like the character budget: a
+    # budget that holds prefix and body in bytes but not the reply prose
+    # delivers the intact body instead of raising on the prose's bytes.
+    result = await render(
+        renderer, edit_with_reply(), target_channel=CHANNEL, max_text_bytes=29
+    )
+    assert result.payload == {
+        "text": "[MA] River: Hello from Matrix",
+        "edit": "111",
+    }
+    assert result.metadata["truncated"] is False
+
+
+def edit_with_thread() -> CanonicalEvent:
+    edit_fact = RelationTargetFact(
+        status="bound_owned",
+        adapter=TARGET,
+        native_channel_id=CHANNEL,
+        native_message_id="111",
+    )
+    thread = EventRelation(
+        relation_type="thread",
+        target_event_id="canonical-target",
+        target_native_ref=None,
+        key=None,
+        fallback_text="Earlier topic",
+        target_fact=None,
+    )
+    return replace_event(
+        mutation("edit", fact=edit_fact),
+        relations=(thread, mutation("edit", fact=edit_fact).relations[0]),
+    )
+
+
+async def test_edit_budget_reserves_the_body_from_thread_prose(renderer):
+    # A thread relation beside a native edit is relation prose too: it
+    # drops when the budget cannot hold it beside the body, and the
+    # replacement is never a fragment of the thread prose.
+    result = await render(
+        renderer, edit_with_thread(), target_channel=CHANNEL, max_text_chars=29
+    )
+    assert result.payload == {
+        "text": "[MA] River: Hello from Matrix",
+        "edit": "111",
+    }
+    assert "[thread on" not in result.payload["text"]
+    assert result.metadata["truncated"] is False
+
+
+async def test_thread_prose_survives_when_both_budgets_fit(renderer):
+    # A thread relation that fits beside the body under both budgets keeps
+    # its readable context in the replacement body.
+    result = await render(renderer, edit_with_thread(), target_channel=CHANNEL)
+    assert result.payload["text"] == (
+        "[MA] River: [thread on: Earlier topic] Hello from Matrix"
+    )
+    assert result.payload["edit"] == "111"
+
+
 async def test_edit_budget_leaving_no_room_for_the_body_is_refused(renderer):
     # A budget that cannot hold the body alone must refuse, not ship a
     # prose fragment as the replacement body.
