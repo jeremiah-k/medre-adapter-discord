@@ -748,6 +748,7 @@ async def test_cancelled_gate_wait_keeps_an_edit_retryable(gateway):
         )
 
     holding = asyncio.create_task(adapter.deliver(edit_for("A")))
+    waiting: asyncio.Task[object] | None = None
     try:
         await asyncio.wait_for(entered.wait(), 1)
         waiting = asyncio.create_task(adapter.deliver(edit_for("B")))
@@ -766,7 +767,13 @@ async def test_cancelled_gate_wait_keeps_an_edit_retryable(gateway):
         assert bot.rest.edit_message.await_count == 1
     finally:
         release.set()
-        await asyncio.gather(holding, return_exceptions=True)
+        for task in (holding, waiting):
+            if task is not None and not task.done():
+                task.cancel()
+        await asyncio.gather(
+            *(task for task in (holding, waiting) if task is not None),
+            return_exceptions=True,
+        )
         await adapter.stop()
 
 
@@ -866,6 +873,7 @@ async def test_edit_gate_waiter_rejudges_availability_after_stop(gateway):
         )
 
     holding = asyncio.create_task(adapter.deliver(edit_for("A")))
+    waiting: asyncio.Task[object] | None = None
     try:
         await asyncio.wait_for(entered.wait(), 1)
         waiting = asyncio.create_task(adapter.deliver(edit_for("B")))
@@ -885,7 +893,15 @@ async def test_edit_gate_waiter_rejudges_availability_after_stop(gateway):
         assert bot.rest.edit_message.await_count == 1
     finally:
         release.set()
-        await asyncio.gather(holding, waiting, return_exceptions=True)
+        for task in (holding, waiting):
+            if task is not None and not task.done():
+                task.cancel()
+        await asyncio.gather(
+            *(task for task in (holding, waiting) if task is not None),
+            return_exceptions=True,
+        )
+        if adapter._accepting:
+            await adapter.stop()
 
 
 async def test_cancelled_native_send_checkpoints_uncertainty(gateway):
@@ -2009,15 +2025,15 @@ async def test_held_delete_notice_admits_once_the_claims_settle_unapplied(gatewa
     adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
     await adapter.start(ctx)
     listen = bot.listeners[hikari.GuildMessageDeleteEvent]
+    release = asyncio.Event()
+
+    async def refused(*args: object, **kwargs: object) -> None:
+        await release.wait()
+        raise DeleteNotSubmitted("Discord Gateway is disconnected")
+
+    adapter._session.delete_message = AsyncMock(side_effect=refused)
+    delivering: asyncio.Task[object] | None = None
     try:
-
-        release = asyncio.Event()
-
-        async def refused(*args, **kwargs):
-            await release.wait()
-            raise DeleteNotSubmitted("Discord Gateway is disconnected")
-
-        adapter._session.delete_message = AsyncMock(side_effect=refused)
         delivering = asyncio.create_task(
             adapter.deliver(
                 RenderingResult("source", "discord_bridge", "11", {"delete": "99"})
@@ -2051,6 +2067,10 @@ async def test_held_delete_notice_admits_once_the_claims_settle_unapplied(gatewa
             "discord:discord_bridge:11:99:delete"
         )
     finally:
+        release.set()
+        if delivering is not None and not delivering.done():
+            delivering.cancel()
+            await asyncio.gather(delivering, return_exceptions=True)
         await adapter.stop()
 
 
