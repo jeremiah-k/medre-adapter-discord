@@ -926,6 +926,24 @@ async def test_reaction_payload_reaches_rest_and_ingests_reaction_adds(gateway):
             11, 18446744073709551615, "\U0001f44d"
         )
 
+        # A custom emoji mention reaches the REST boundary as Discord's
+        # name:id form, not the raw angle-bracket token.
+        await adapter.deliver(
+            RenderingResult(
+                "source",
+                "discord_bridge",
+                "11",
+                {
+                    "reaction": "<a:shake:999>",
+                    "reaction_target": "18446744073709551615",
+                },
+            )
+        )
+        bot.rest.add_reaction.assert_awaited_with(
+            11, 18446744073709551615, "shake", emoji_id=999
+        )
+        bot.rest.add_reaction.reset_mock()
+
         # A vanished target refuses permanently before any submission, and
         # the raised error — never the SDK fixture — carries no raw body.
         vanished = hikari.NotFoundError("http://loopback", {}, b"gone-secret")
@@ -1664,9 +1682,23 @@ async def test_native_operation_wire_shapes_over_loopback(monkeypatch):
                     },
                 )
             )
+            # A custom emoji mention is sent as Discord's name:id key; the
+            # REST route carries it percent-encoded, never with brackets.
+            await adapter.deliver(
+                RenderingResult(
+                    "source",
+                    "discord_bridge",
+                    "11",
+                    {
+                        "reaction": "<a:shake:999>",
+                        "reaction_target": "18446744073709551615",
+                    },
+                )
+            )
             assert reactions == [
                 "/channels/11/messages/18446744073709551615/reactions/"
-                "%F0%9F%91%8D/@me"
+                "%F0%9F%91%8D/@me",
+                "/channels/11/messages/18446744073709551615/reactions/" "shake:999/@me",
             ]
 
             await adapter.send_typing(

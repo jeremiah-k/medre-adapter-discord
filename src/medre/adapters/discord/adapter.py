@@ -110,7 +110,21 @@ def snowflake_target(value: object) -> str | None:
     return value
 
 
-_CUSTOM_EMOJI = re.compile(r"<a?:[A-Za-z0-9_]{1,32}:[0-9]{1,20}>")
+_CUSTOM_EMOJI = re.compile(r"<a?:(?P<name>[A-Za-z0-9_]{1,32}):(?P<id>[0-9]{1,20})>")
+
+
+def custom_emoji_parts(token: str) -> tuple[str, int] | None:
+    """Split a custom emoji mention into its REST name and id, or ``None``.
+
+    Discord's reaction endpoint accepts a custom emoji only as its
+    ``name:id`` key, so callers convert the ``<:name:id>`` mention before
+    the wire; passing the mention verbatim would quote its angle brackets.
+    """
+    match = _CUSTOM_EMOJI.fullmatch(token)
+    if match is None:
+        return None
+    return match["name"], int(match["id"])
+
 
 # Unicode emoji live almost entirely in the symbol categories. VS16 completes
 # text-presentation sequences, the enclosing keycap completes the ASCII-base

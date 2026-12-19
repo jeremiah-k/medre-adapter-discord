@@ -10,6 +10,7 @@ from aiohttp import ClientConnectionError
 from hikari.messages import MessageReferenceType
 from medre.core.contracts import AdapterPermanentError, AdapterSendError
 
+from .adapter import custom_emoji_parts
 from .config import DiscordConfig, parse_channel
 
 START_TIMEOUT = 20
@@ -298,13 +299,22 @@ class DiscordSession:
         """Attach one emoji to a message; duplicates are accepted by Discord.
 
         The reaction carries no native message identity, so nothing is
-        returned for core to persist as an outbound ref.
+        returned for core to persist as an outbound ref. A custom emoji
+        mention travels as Discord's ``name:id`` REST form, never as the
+        raw angle-bracket token.
         """
         if not self._ready or not self.connected:
             raise AdapterSendError("Discord Gateway is disconnected")
         try:
             async with asyncio.timeout(SEND_TIMEOUT):
-                await self.bot.rest.add_reaction(channel, int(message_id), emoji)
+                parts = custom_emoji_parts(emoji)
+                if parts is not None:
+                    name, emoji_id = parts
+                    await self.bot.rest.add_reaction(
+                        channel, int(message_id), name, emoji_id=emoji_id
+                    )
+                else:
+                    await self.bot.rest.add_reaction(channel, int(message_id), emoji)
         except hikari.RateLimitTooLongError as exc:
             raise AdapterSendError(
                 "Discord requested a retry delay",
