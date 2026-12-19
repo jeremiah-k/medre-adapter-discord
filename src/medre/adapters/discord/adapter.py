@@ -335,6 +335,11 @@ class DiscordAdapter(AdapterContract):
         # Each entry holds one claim per outstanding delete attempt, so an
         # attempt's release never touches a concurrent attempt's claim.
         self._relay_deleted: dict[str, dict[object, None]] = {}
+        # At most one held notification per remembered target: a Gateway
+        # delete that arrives while the relay's own request is pending may
+        # be that request's echo, so it waits for the claims to settle
+        # instead of being discarded outright.
+        self._held_deletes: dict[str, tuple[str, str, datetime]] = {}
         self._edit_gates: dict[tuple[int, str], _EditGate] = {}
 
     async def start(self, ctx: AdapterContext) -> None:
@@ -420,15 +425,43 @@ class DiscordAdapter(AdapterContract):
             claims[claim] = None
             self._relay_deleted[message_id] = claims
         while len(self._relay_deleted) > _RELAY_DELETE_MEMORY:
-            del self._relay_deleted[next(iter(self._relay_deleted))]
+            evicted = next(iter(self._relay_deleted))
+            del self._relay_deleted[evicted]
+            self._held_deletes.pop(evicted, None)
 
     def _forget_relay_delete(self, message_id: str, claim: object) -> None:
-        """Drop one attempt's claim; the entry survives any other claim."""
+        """Drop one attempt's claim; the entry survives any other claim.
+
+        Releasing the last claim settles the target: a delete notification
+        the pending claim had held is admitted now, because every outcome
+        that releases a claim proves the relay's request placed nothing
+        that landed and the notice was a foreign deletion.
+        """
         claims = self._relay_deleted.get(message_id)
         if claims is not None:
             claims.pop(claim, None)
             if not claims:
                 del self._relay_deleted[message_id]
+                notice = self._held_deletes.pop(message_id, None)
+                if notice is not None:
+                    self._admit_held_delete(message_id, notice)
+
+    def _admit_held_delete(
+        self, message_id: str, notice: tuple[str, str, datetime]
+    ) -> None:
+        """Admit one delete notification a pending claim had held."""
+        ctx = self.ctx
+        if ctx is None:
+            return
+        channel, guild_id, received_at = notice
+        event = delete_event(
+            self.adapter_id,
+            channel=channel,
+            message_id=message_id,
+            timestamp=received_at,
+            guild_id=guild_id,
+        )
+        self._admit(event)
 
     @contextlib.asynccontextmanager
     async def _edit_target_gate(self, channel: int, target: str) -> AsyncIterator[None]:
@@ -495,6 +528,15 @@ class DiscordAdapter(AdapterContract):
         if not self._accepting or self.ctx is None:
             return
         if message_id in self._relay_deleted:
+            # A relay delete is still outstanding, so this notification may
+            # be its own echo. Keep one notice with its receive instant:
+            # if every claim then settles without the delete applying, the
+            # notice is admitted as the foreign deletion it reports; if a
+            # relay request succeeds, the notice stays suppressed with the
+            # claim that owns it.
+            self._held_deletes.setdefault(
+                message_id, (channel, guild_id, self.ctx.clock())
+            )
             return
         event = delete_event(
             self.adapter_id,

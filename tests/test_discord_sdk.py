@@ -1650,10 +1650,11 @@ async def test_delete_reservation_releases_only_for_own_definite_failures(gatewa
         await drain()
         assert deleted_event(60).event_id == "discord:discord_bridge:11:60:delete"
 
-        # A foreign delete that lands before the refusal is swallowed by the
-        # pre-remembered mark — the documented echo-before-response loss
-        # window — while the refusal releases this attempt's reservation,
-        # so the same message admits again afterwards.
+        # A foreign delete that lands before the refusal is held by the
+        # pre-remembered mark instead of being discarded, and the refusal —
+        # an outcome proving nothing landed — admits the held notice once.
+        # A repeat of the same Gateway delete re-admits the same identity,
+        # which durable ingress collapses.
         swallowed = ctx.admit_inbound.await_count
 
         async def echo_then_refuse(channel, message_id):
@@ -1667,7 +1668,8 @@ async def test_delete_reservation_releases_only_for_own_definite_failures(gatewa
             )
         bot.rest.delete_message.side_effect = None
         await drain()
-        assert ctx.admit_inbound.await_count == swallowed
+        assert ctx.admit_inbound.await_count == swallowed + 1
+        assert deleted_event(57).event_id == "discord:discord_bridge:11:57:delete"
         await listen(SimpleNamespace(channel_id=11, message_id=57, guild_id=42))
         await drain()
         assert deleted_event(57).event_id == "discord:discord_bridge:11:57:delete"
@@ -1972,6 +1974,110 @@ async def test_delete_echo_memory_evicts_its_oldest_reservations(gateway):
         async with asyncio.timeout(1):
             await adapter._queue.join()
         assert ctx.admit_inbound.await_count == retained
+    finally:
+        await adapter.stop()
+
+
+async def test_held_delete_notice_admits_once_the_claims_settle_unapplied(gateway):
+    """A foreign delete held by a pending claim is not lost on release.
+
+    The relay discards no notification outright: while its own request is
+    pending the notice waits, and when every claim settles without the
+    delete applying — the only outcomes that release a claim — the held
+    notice admits once as the foreign deletion it reports.
+    """
+    import hikari
+    from medre.core.contracts import AdapterSendError
+
+    from medre.adapters.discord.session import DeleteNotSubmitted
+
+    bot, _ = gateway
+    ctx = context()
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(ctx)
+    listen = bot.listeners[hikari.GuildMessageDeleteEvent]
+    try:
+
+        release = asyncio.Event()
+
+        async def refused(*args, **kwargs):
+            await release.wait()
+            raise DeleteNotSubmitted("Discord Gateway is disconnected")
+
+        adapter._session.delete_message = AsyncMock(side_effect=refused)
+        delivering = asyncio.create_task(
+            adapter.deliver(
+                RenderingResult("source", "discord_bridge", "11", {"delete": "99"})
+            )
+        )
+        async with asyncio.timeout(1):
+            while True:
+                if "99" in adapter._relay_deleted:
+                    break
+                await asyncio.sleep(0)
+        # The moderator's delete arrives while the relay's request is
+        # pending: it is held as a possible echo, not admitted.
+        await listen(SimpleNamespace(channel_id=11, message_id=99, guild_id=42))
+        async with asyncio.timeout(1):
+            while True:
+                if "99" in adapter._held_deletes:
+                    break
+                await asyncio.sleep(0)
+        held = ctx.admit_inbound.await_count
+        await listen(SimpleNamespace(channel_id=11, message_id=99, guild_id=42))
+        assert "99" in adapter._held_deletes
+
+        # The request settles without applying; the held notice admits once.
+        release.set()
+        with pytest.raises(AdapterSendError):
+            await asyncio.wait_for(delivering, 1)
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        assert ctx.admit_inbound.await_count == held + 1
+        assert ctx.admit_inbound.await_args.args[0].event_id == (
+            "discord:discord_bridge:11:99:delete"
+        )
+    finally:
+        await adapter.stop()
+
+
+async def test_successful_delete_keeps_its_held_echo_suppressed(gateway):
+    """A relay request that succeeds keeps suppressing the held notice.
+
+    The claim of a performed delete is never released, so a notice that
+    arrived while the request was pending stays held: it was the relay's
+    own echo, and no later release can resurrect it.
+    """
+    import hikari
+
+    bot, _ = gateway
+    ctx = context()
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(ctx)
+    listen = bot.listeners[hikari.GuildMessageDeleteEvent]
+    try:
+        delivering = asyncio.create_task(
+            adapter.deliver(
+                RenderingResult("source", "discord_bridge", "11", {"delete": "77"})
+            )
+        )
+        async with asyncio.timeout(1):
+            while True:
+                if "77" in adapter._relay_deleted:
+                    break
+                await asyncio.sleep(0)
+        await listen(SimpleNamespace(channel_id=11, message_id=77, guild_id=42))
+        await asyncio.wait_for(delivering, 1)
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        # The echo arrived before the response; it is held, not admitted,
+        # and repeats stay held while the performed claim lives on.
+        assert ctx.admit_inbound.await_count == 0
+        assert "77" in adapter._held_deletes
+        await listen(SimpleNamespace(channel_id=11, message_id=77, guild_id=42))
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        assert ctx.admit_inbound.await_count == 0
     finally:
         await adapter.stop()
 
