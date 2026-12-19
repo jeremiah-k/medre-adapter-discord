@@ -251,7 +251,8 @@ async def test_unrenderable_reaction_key_keeps_readable_prose(renderer):
         reaction(),  # no native target resolved
         reaction(ref=NativeRef(TARGET, "999", "111")),  # different channel
         reaction(ref=NativeRef("tg-bridge", CHANNEL, "111")),  # different adapter
-        reaction(total=2),  # more than one reaction relation
+        # more than one reaction relation, each with a resolvable target
+        reaction(total=2, ref=NativeRef(TARGET, CHANNEL, "111")),
     ],
 )
 async def test_unresolved_reaction_keeps_readable_prose(renderer, event):
