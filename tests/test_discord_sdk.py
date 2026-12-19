@@ -2412,6 +2412,76 @@ async def test_reaction_epoch_survives_memory_eviction(gateway):
         await adapter.stop()
 
 
+async def test_moderator_clears_mint_a_new_identity_for_the_readd(gateway):
+    """A re-add after a moderator clear is a new event, not a replay.
+
+    Clearing all reactions — or every instance of one emoji — ends the
+    occurrences the clear removed. A member re-adding the same emoji after
+    either clear must mint an identity no earlier addition used, and the
+    clear itself publishes no canonical removal.
+    """
+    import hikari
+
+    bot, _ = gateway
+    ctx = context()
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(ctx)
+    add_listener = bot.listeners[hikari.GuildReactionAddEvent]
+    clear_all_listener = bot.listeners[hikari.GuildReactionDeleteAllEvent]
+    clear_emoji_listener = bot.listeners[hikari.GuildReactionDeleteEmojiEvent]
+
+    def add() -> SimpleNamespace:
+        return SimpleNamespace(
+            channel_id=11,
+            message_id=51,
+            user_id=73,
+            guild_id=42,
+            member=None,
+            emoji_name="\U0001f44d",
+            emoji_id=None,
+            is_animated=False,
+            is_burst=False,
+        )
+
+    def clear_all() -> SimpleNamespace:
+        return SimpleNamespace(channel_id=11, message_id=51, guild_id=42)
+
+    def clear_emoji() -> SimpleNamespace:
+        return SimpleNamespace(
+            channel_id=11,
+            message_id=51,
+            guild_id=42,
+            emoji_name="\U0001f44d",
+            emoji_id=None,
+        )
+
+    async def drain():
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+
+    try:
+        await add_listener(add())
+        await drain()
+        first = ctx.admit_inbound.await_args.args[0].event_id
+        await clear_all_listener(clear_all())
+        await drain()
+        assert ctx.admit_inbound.await_count == 1
+        await add_listener(add())
+        await drain()
+        assert ctx.admit_inbound.await_count == 2
+        assert ctx.admit_inbound.await_args.args[0].event_id != first
+        # Clearing one emoji's instances advances the same way.
+        await clear_emoji_listener(clear_emoji())
+        await drain()
+        assert ctx.admit_inbound.await_count == 2
+        await add_listener(add())
+        await drain()
+        assert ctx.admit_inbound.await_count == 3
+        assert ctx.admit_inbound.await_args.args[0].event_id != first
+    finally:
+        await adapter.stop()
+
+
 async def test_edit_identity_and_stale_boundary(gateway):
     import hikari
 

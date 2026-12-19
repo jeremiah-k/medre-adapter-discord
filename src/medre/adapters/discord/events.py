@@ -107,8 +107,9 @@ def reaction_event(
     (actor, key, epoch) names one deterministic event per reaction state;
     Gateway redelivery collapses onto it instead of admitting a second
     event. The epoch counts the removals the relay observed for that
-    (actor, key) pair, so a member re-adding the same emoji mints a new
-    identity while a replayed addition collapses.
+    (actor, key) pair — raised past evicted entries and moderator clears —
+    so a member re-adding the same emoji mints a new identity while a
+    replayed addition collapses.
     """
     digest = hashlib.sha256(f"{author_id}\0{key}\0{epoch}".encode()).hexdigest()[:16]
     native: dict[str, object] = {

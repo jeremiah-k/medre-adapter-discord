@@ -410,6 +410,7 @@ class DiscordAdapter(AdapterContract):
                 on_typing=self._on_typing,
                 on_reaction=self._on_reaction,
                 on_reaction_removed=self._on_reaction_removed,
+                on_reactions_cleared=self._on_reactions_cleared,
                 on_edit=self._on_edit,
                 on_delete=self._on_delete,
             )
@@ -619,6 +620,22 @@ class DiscordAdapter(AdapterContract):
             evicted = self._reaction_epochs.pop(oldest)
             if evicted >= self._reaction_epoch_floor:
                 self._reaction_epoch_floor = evicted + 1
+
+    def _on_reactions_cleared(self, channel: str, message_id: str) -> None:
+        """End every reaction occurrence on a message a moderator cleared.
+
+        The tracked occurrences fold into the shared floor and the floor
+        itself advances, so a member re-adding any emoji afterwards mints
+        an identity no earlier addition used — a tracked pair through its
+        folded count, an untracked one through the floor advance alone.
+        No canonical removal is published for the clear.
+        """
+        prefix = (channel, message_id)
+        for key in [k for k in self._reaction_epochs if k[:2] == prefix]:
+            evicted = self._reaction_epochs.pop(key)
+            if evicted >= self._reaction_epoch_floor:
+                self._reaction_epoch_floor = evicted + 1
+        self._reaction_epoch_floor += 1
 
     def _on_reaction(
         self,

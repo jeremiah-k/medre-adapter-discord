@@ -94,6 +94,7 @@ class DiscordSession:
             Callable[[str, str, str, str | None, str, str], None] | None
         ) = None,
         on_reaction_removed: Callable[[str, str, str, str], None] | None = None,
+        on_reactions_cleared: Callable[[str, str], None] | None = None,
         on_edit: (
             Callable[[str, str, str, datetime, str, str, str | None], None] | None
         ) = None,
@@ -223,6 +224,29 @@ class DiscordSession:
                 return None
             return f"<{'a' if event.is_animated else ''}:{name}:{event.emoji_id}>"
 
+        async def on_reactions_clear(event: hikari.GuildReactionDeleteAllEvent) -> None:
+            # A moderator clear ends the reaction occurrences it removed;
+            # the identity tracker learns it so a member re-adding the same
+            # emoji afterwards is never a replay of a pre-clear addition.
+            # The clear itself publishes nothing.
+            if not self._ready or int(event.channel_id) not in self._channels:
+                return
+            if on_reactions_cleared is None:
+                return
+            on_reactions_cleared(str(event.channel_id), str(event.message_id))
+
+        async def on_reaction_emoji_clear(
+            event: hikari.GuildReactionDeleteEmojiEvent,
+        ) -> None:
+            # Clearing every instance of one emoji ends those occurrences
+            # the same way; the tracker keys occurrences per message, so
+            # both clears advance the same identities.
+            if not self._ready or int(event.channel_id) not in self._channels:
+                return
+            if on_reactions_cleared is None:
+                return
+            on_reactions_cleared(str(event.channel_id), str(event.message_id))
+
         async def on_reaction_add(event: hikari.GuildReactionAddEvent) -> None:
             if not self._ready or int(event.channel_id) not in self._channels:
                 return
@@ -292,6 +316,10 @@ class DiscordSession:
         self.bot.subscribe(hikari.GuildTypingEvent, on_typing_event)
         self.bot.subscribe(hikari.GuildReactionAddEvent, on_reaction_add)
         self.bot.subscribe(hikari.GuildReactionDeleteEvent, on_reaction_remove)
+        self.bot.subscribe(hikari.GuildReactionDeleteAllEvent, on_reactions_clear)
+        self.bot.subscribe(
+            hikari.GuildReactionDeleteEmojiEvent, on_reaction_emoji_clear
+        )
         self.bot.subscribe(hikari.GuildMessageUpdateEvent, on_update)
         self.bot.subscribe(hikari.GuildMessageDeleteEvent, on_delete_event)
 
