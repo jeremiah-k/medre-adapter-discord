@@ -472,6 +472,33 @@ async def test_bound_mutation_fact_keeps_readable_prose(renderer, kind):
     assert result.fallback_applied == f"relation_{kind}"
 
 
+@pytest.mark.parametrize(
+    "kind",
+    ["edit", "delete"],
+)
+async def test_wrong_destination_mutation_fact_keeps_readable_prose(renderer, kind):
+    # A bound_owned fact bound to another destination proves ownership of a
+    # different channel, never this one: the destination-scoped resolver
+    # refuses it and the mutation degrades to readable prose instead of
+    # mutating a message this destination cannot address.
+    event = mutation(
+        kind,
+        text=None,
+        fact=RelationTargetFact(
+            status="bound_owned",
+            adapter=TARGET,
+            native_channel_id="999",
+            native_message_id="111",
+        ),
+    )
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert set(result.payload) == {"text"}
+    assert f"[{kind} of: Earlier topic]" in result.payload["text"]
+    assert result.fallback_applied == f"relation_{kind}"
+    assert "edit" not in result.payload
+    assert "delete" not in result.payload
+
+
 async def test_out_of_scope_mutation_fact_keeps_readable_prose(renderer):
     event = mutation(
         "edit",
