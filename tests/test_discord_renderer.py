@@ -698,9 +698,11 @@ async def test_bound_owned_delete_renders_the_native_payload(renderer):
     ["edit", "delete"],
 )
 async def test_unbound_mutations_keep_readable_prose(renderer, kind):
+    # The edit case carries a replacement body, so the missing binding —
+    # not a missing body — is the reason the payload keeps prose.
     result = await render(
         renderer,
-        mutation(kind, text=None if kind == "delete" else None),
+        mutation(kind, text=None if kind == "delete" else "Hello from Matrix"),
         target_channel=CHANNEL,
     )
     assert set(result.payload) == {"text"}
@@ -716,7 +718,13 @@ async def test_raw_ref_mutations_keep_readable_prose(renderer, kind):
     # Q13: a bare exact-scope ref without a bound_owned fact never renders
     # a native mutation — the renderer refuses it itself instead of leaning
     # on core's Phase 2.75 gate alone.
-    event = mutation(kind, text=None, ref=NativeRef(TARGET, CHANNEL, "111"))
+    # The edit case carries a replacement body, so the bare reference —
+    # not a missing body — is the reason the payload keeps prose.
+    event = mutation(
+        kind,
+        text=None if kind == "delete" else "Hello from Matrix",
+        ref=NativeRef(TARGET, CHANNEL, "111"),
+    )
     result = await render(renderer, event, target_channel=CHANNEL)
     assert set(result.payload) == {"text"}
     assert f"[{kind} of: Earlier topic]" in result.payload["text"]
@@ -731,9 +739,11 @@ async def test_bound_mutation_fact_keeps_readable_prose(renderer, kind):
     # Q13: ``bound`` is referential authority, not mutation authority, and
     # core's resolver accepts either bound status — so the renderer checks
     # bound_owned itself and a hand-built bound fact degrades to prose.
+    # The edit case carries a replacement body, so the merely bound fact —
+    # not a missing body — is the reason the payload keeps prose.
     event = mutation(
         kind,
-        text=None,
+        text=None if kind == "delete" else "Hello from Matrix",
         fact=RelationTargetFact(
             status="bound",
             adapter=TARGET,
@@ -756,9 +766,11 @@ async def test_wrong_destination_mutation_fact_keeps_readable_prose(renderer, ki
     # different channel, never this one: the destination-scoped resolver
     # refuses it and the mutation degrades to readable prose instead of
     # mutating a message this destination cannot address.
+    # The edit case carries a replacement body, so the wrong destination —
+    # not a missing body — is the reason the payload keeps prose.
     event = mutation(
         kind,
-        text=None,
+        text=None if kind == "delete" else "Hello from Matrix",
         fact=RelationTargetFact(
             status="bound_owned",
             adapter=TARGET,
@@ -799,7 +811,7 @@ async def test_fallback_strategy_never_emits_the_native_mutation(renderer, kind)
     # test.
     event = mutation(
         kind,
-        text=None,
+        text=None if kind == "delete" else "Hello from Matrix",
         fact=RelationTargetFact(
             status="bound_owned",
             adapter=TARGET,
@@ -807,6 +819,8 @@ async def test_fallback_strategy_never_emits_the_native_mutation(renderer, kind)
             native_message_id="111",
         ),
     )
+    # The edit case carries a replacement body, so the fallback strategy —
+    # not a missing body — is the reason the payload keeps prose.
     result = await render(
         renderer, event, target_channel=CHANNEL, delivery_strategy="fallback_text"
     )
