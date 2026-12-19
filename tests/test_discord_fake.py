@@ -287,8 +287,25 @@ async def test_edit_identity_splits_same_time_bodies_and_migrates_legacy_rows(
         second = await store.admit_ingress(body_b, body_b.source_native_ref, "live")
         assert second.created is True
 
-        # The original native triple still resolves uniquely to the message.
-        again = await store.admit_ingress(message, message_ref, "live")
+        # The original native triple still resolves uniquely to the message:
+        # a fresh event id and ref row carrying the same triple collapses
+        # onto the message alone, so the collapse can only come from
+        # native-identity lookup, not event-id or ref-row deduplication.
+        triple_probe = replace_event(
+            message,
+            event_id=f"{message.event_id}:triple-probe",
+        )
+        triple_ref = NativeMessageRef(
+            id=f"nref-triple-{uuid.uuid4()}",
+            event_id=triple_probe.event_id,
+            adapter=ref.adapter,
+            native_channel_id=ref.native_channel_id,
+            native_message_id=ref.native_message_id,
+            native_thread_id=ref.native_thread_id,
+            native_relation_id=None,
+            direction="inbound",
+        )
+        again = await store.admit_ingress(triple_probe, triple_ref, "live")
         assert again.created is False
         assert again.event_id == message.event_id
     finally:
