@@ -19,6 +19,10 @@ REST_RETRY_DELAY = 1.0
 RETRYABLE_HTTP_STATUSES = frozenset((500, 502, 503, 504))
 
 
+class DeleteRefused(AdapterPermanentError):
+    """Discord answered a delete with a refusal, so nothing was removed."""
+
+
 def startup_reason(exc: Exception) -> str:
     if isinstance(exc, hikari.GatewayServerClosedConnectionError) and exc.code == 4014:
         return (
@@ -45,6 +49,10 @@ class DiscordSession:
         on_reaction: (
             Callable[[str, str, str, str | None, str, str], None] | None
         ) = None,
+        on_edit: (
+            Callable[[str, str, str, datetime, str, str, str | None], None] | None
+        ) = None,
+        on_delete: Callable[[str, str, str], None] | None = None,
     ) -> None:
         self._channels = {
             parse_channel(channel) for channel in config.channel_allowlist
@@ -163,11 +171,53 @@ class DiscordSession:
                 token,
             )
 
+        async def on_update(event: hikari.GuildMessageUpdateEvent) -> None:
+            # A canonical edit needs the edited body and its edit instant;
+            # bot and webhook edits, embed/pin lazy updates, and the relay's
+            # own echoes are not content edits. Partial updates deserialize
+            # absent fields as hikari's UNDEFINED, so the instant and the
+            # author are checked by type, never by presence alone.
+            if not self._ready or int(event.channel_id) not in self._channels:
+                return
+            if on_edit is None or event.is_bot or event.is_webhook:
+                return
+            message = event.message
+            if not isinstance(message.edited_timestamp, datetime):
+                return
+            content = message.content
+            if not isinstance(content, str) or not content.strip():
+                return
+            author = message.author
+            if author is hikari.undefined.UNDEFINED or (
+                self._self_id is not None and int(author.id) == self._self_id
+            ):
+                return
+            member = message.member
+            on_edit(
+                str(event.channel_id),
+                str(event.message_id),
+                content,
+                message.edited_timestamp,
+                str(event.guild_id),
+                str(author.id),
+                member.display_name if member else author.display_name,
+            )
+
+        async def on_delete_event(event: hikari.GuildMessageDeleteEvent) -> None:
+            # Bulk clears are a separate event and stay unmapped.
+            if not self._ready or int(event.channel_id) not in self._channels:
+                return
+            if on_delete is None:
+                return
+            on_delete(str(event.channel_id), str(event.message_id), str(event.guild_id))
+
         self._started = began
         self.bot.subscribe(hikari.StartedEvent, on_started)
         self.bot.subscribe(hikari.GuildMessageCreateEvent, on_create)
         self.bot.subscribe(hikari.GuildTypingEvent, on_typing_event)
         self.bot.subscribe(hikari.GuildReactionAddEvent, on_reaction_add)
+        self.bot.subscribe(hikari.GuildMessageUpdateEvent, on_update)
+        self.bot.subscribe(hikari.GuildMessageDeleteEvent, on_delete_event)
 
     @property
     def bot_id(self) -> int | None:
@@ -269,6 +319,85 @@ class DiscordSession:
         except Exception:
             raise AdapterPermanentError(
                 "Discord reaction acceptance is unknown; inspect the channel before replay"
+            ) from None
+
+    async def edit_message(self, channel: int, message_id: str, text: str) -> None:
+        """Replace a message body; edits carry no nonce, so retry is idempotent.
+
+        The edit keeps the target's native identity, so nothing is returned
+        for core to persist as an outbound ref.
+        """
+        if not self._ready or not self.connected:
+            raise AdapterSendError("Discord Gateway is disconnected")
+        try:
+            async with asyncio.timeout(SEND_TIMEOUT):
+                for retry in (False, True):
+                    try:
+                        await self.bot.rest.edit_message(channel, int(message_id), text)
+                        break
+                    except hikari.RateLimitTooLongError as exc:
+                        if retry:
+                            raise AdapterSendError(
+                                "Discord edit acceptance is unknown; inspect the channel before replay",
+                                transient=False,
+                                retry_after_seconds=exc.retry_after,
+                            ) from None
+                        raise AdapterSendError(
+                            "Discord requested a retry delay",
+                            retry_after_seconds=exc.retry_after,
+                        ) from None
+                    except hikari.NotFoundError:
+                        raise AdapterPermanentError(
+                            "Discord cannot edit a message that no longer exists"
+                        ) from None
+                    except hikari.ClientHTTPResponseError:
+                        raise AdapterPermanentError(
+                            "Discord rejected the edit"
+                        ) from None
+                    except hikari.HTTPError as exc:
+                        retryable = (
+                            isinstance(exc, hikari.HTTPResponseError)
+                            and exc.status in RETRYABLE_HTTP_STATUSES
+                        ) or isinstance(
+                            exc.__cause__, (TimeoutError, ClientConnectionError)
+                        )
+                        if retry or not retryable:
+                            raise
+                    await asyncio.sleep(REST_RETRY_DELAY)
+                else:
+                    raise AssertionError(
+                        "both Discord edit attempts exited without an outcome"
+                    )
+        except AdapterSendError:
+            raise
+        except Exception:
+            raise AdapterPermanentError(
+                "Discord edit acceptance is unknown; inspect the channel before replay"
+            ) from None
+
+    async def delete_message(self, channel: int, message_id: str) -> None:
+        """Remove a message; an already-deleted target holds the end state.
+
+        The delete keeps the target's native identity, so nothing is
+        returned for core to persist as an outbound ref.
+        """
+        if not self._ready or not self.connected:
+            raise AdapterSendError("Discord Gateway is disconnected")
+        try:
+            async with asyncio.timeout(SEND_TIMEOUT):
+                await self.bot.rest.delete_message(channel, int(message_id))
+        except hikari.NotFoundError:
+            pass
+        except hikari.RateLimitTooLongError as exc:
+            raise AdapterSendError(
+                "Discord requested a retry delay",
+                retry_after_seconds=exc.retry_after,
+            ) from None
+        except hikari.ClientHTTPResponseError as exc:
+            raise DeleteRefused("Discord rejected the delete") from exc
+        except Exception:
+            raise AdapterPermanentError(
+                "Discord delete acceptance is unknown; inspect the channel before replay"
             ) from None
 
     async def send(

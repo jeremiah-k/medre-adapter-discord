@@ -3,24 +3,32 @@
 The real adapter and the network-free fake share one ``CAPABILITIES``
 object, so the ``replies="native"`` declaration flips together with the
 implemented send/ingest contract. The fake validates the renderer's native
-reply payload through the real adapter gate and emits decimal snowflake IDs
-that round-trip as reply targets without SDK or network.
+payload through the real adapter gate and emits decimal snowflake IDs for
+text-bearing sends that round-trip as reply targets without SDK or network;
+in-place reactions, edits, and deletes keep their target's identity and
+report no native message of their own. Discord event mapping also holds
+under real durable admission: an edit claims no native ref, so it is
+created even when the original message's ref is already stored.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
 import pytest
 from medre.core.contracts import AdapterContext, AdapterPermanentError
-from medre.core.events.canonical import NativeRef
+from medre.core.events.canonical import NativeMessageRef, NativeRef
 from medre.core.rendering.renderer import RenderingContext, RenderingResult
+from medre.core.storage.sqlite.storage import SQLiteStorage
+from msgspec.structs import replace as replace_event
 
 from medre.adapters.discord.adapter import DiscordAdapter
 from medre.adapters.discord.config import SAMPLE_CHANNEL, DiscordConfig
+from medre.adapters.discord.events import edit_event, message_event
 from medre.adapters.discord.fake import FakeDiscordAdapter
 from medre.adapters.discord.profile import CAPABILITIES
 from medre.adapters.discord.renderer import DiscordRenderer
@@ -39,8 +47,8 @@ def context() -> AdapterContext:
 async def test_shared_declaration_flips_replies_native_for_both_adapters():
     assert CAPABILITIES.replies == "native"
     assert CAPABILITIES.reactions == "native"
-    assert CAPABILITIES.edits == "unsupported"
-    assert CAPABILITIES.deletes == "unsupported"
+    assert CAPABILITIES.edits == "native"
+    assert CAPABILITIES.deletes == "native"
     assert CAPABILITIES.typing is True
     real = DiscordAdapter(DiscordConfig("discord_bridge", (SAMPLE_CHANNEL,)))
     fake = FakeDiscordAdapter("discord_bridge")
@@ -109,6 +117,69 @@ async def test_fake_delivers_the_native_reply_payload():
             )
     finally:
         await fake.stop()
+
+
+async def test_durable_admission_creates_the_edit_without_a_native_ref(tmp_path):
+    """An edit event claims no (adapter, channel, message) identity.
+
+    Core's durable admission treats an existing native identity as a
+    duplicate and returns the original event. The edit therefore mints no
+    native ref of its own, and admitting it after the original message
+    still creates a distinct event; claiming the message's triple collapses
+    the edit onto the message instead.
+    """
+    store = SQLiteStorage(str(tmp_path / "edit-admission.db"))
+    await store.initialize()
+    try:
+        message = message_event(
+            "discord_bridge",
+            channel="11",
+            message_id="51",
+            text="Original body",
+            timestamp=datetime(2026, 12, 19, 11, 0, tzinfo=UTC),
+            guild_id="42",
+            author_id="73",
+            author_name="Example sender",
+        )
+        ref = message.source_native_ref
+        assert ref is not None
+        message_ref = NativeMessageRef(
+            id=f"nref-inbound-{uuid.uuid4()}",
+            event_id=message.event_id,
+            adapter=ref.adapter,
+            native_channel_id=ref.native_channel_id,
+            native_message_id=ref.native_message_id,
+            native_thread_id=ref.native_thread_id,
+            native_relation_id=None,
+            direction="inbound",
+        )
+        admitted = await store.admit_ingress(message, message_ref, "live")
+        assert admitted.created is True
+        assert admitted.event_id == message.event_id
+
+        edited = edit_event(
+            "discord_bridge",
+            channel="11",
+            message_id="51",
+            text="Edited body",
+            timestamp=datetime(2026, 12, 19, 12, 0, tzinfo=UTC),
+            guild_id="42",
+            author_id="73",
+        )
+        assert edited.source_native_ref is None
+        created = await store.admit_ingress(edited, edited.source_native_ref, "live")
+        assert created.created is True
+        assert created.event_id == edited.event_id
+
+        claim = replace_event(edited, source_native_ref=ref)
+        # Production derives the persisted ref from the event itself, so the
+        # claim carries its own record with the message's identity triple.
+        claim_ref = replace_event(message_ref, event_id=claim.event_id)
+        collapsed = await store.admit_ingress(claim, claim_ref, "live")
+        assert collapsed.created is False
+        assert collapsed.event_id == message.event_id
+    finally:
+        await store.close()
 
 
 async def test_fake_produced_id_round_trips_as_a_native_reply_target():
@@ -265,6 +336,53 @@ async def test_fake_delivers_the_native_reaction_payload_and_pins_the_flip():
                 "reply_must_exist": False,
             },
             {"reaction": "\U0001f44d", "reaction_target": "5", "bogus": 1},
+        ):
+            with pytest.raises(AdapterPermanentError):
+                await fake.deliver(
+                    RenderingResult("source", "discord_bridge", SAMPLE_CHANNEL, payload)
+                )
+    finally:
+        await fake.stop()
+
+
+async def test_fake_delivers_mutation_payloads_and_pins_the_flip():
+    assert CAPABILITIES.edits == "native"
+    assert CAPABILITIES.deletes == "native"
+    fake = FakeDiscordAdapter("discord_bridge")
+    await fake.start(context())
+    try:
+        edited = await fake.deliver(
+            RenderingResult(
+                "source",
+                "discord_bridge",
+                SAMPLE_CHANNEL,
+                {"text": "Replacement body", "edit": "18446744073709551615"},
+            )
+        )
+        # An edit replaces its target in place: it reports no new native
+        # message identity.
+        assert edited.native_message_id is None
+        assert edited.native_channel_id == SAMPLE_CHANNEL
+        deleted = await fake.deliver(
+            RenderingResult(
+                "source",
+                "discord_bridge",
+                SAMPLE_CHANNEL,
+                {"delete": "18446744073709551615"},
+            )
+        )
+        assert deleted.native_message_id is None
+        for payload in (
+            {"text": "b", "edit": "not-a-snowflake"},
+            {"edit": "5"},
+            {"text": "   ", "edit": "5"},
+            {"edit": "5", "delete": "5"},
+            {"edit": "5", "reaction_target": "6"},
+            {"text": "b", "edit": "5", "mentions_reply": False},
+            {"delete": "5", "reply_must_exist": False},
+            {"delete": "18446744073709551615", "text": "carry-on prose"},
+            {"edit": "5", "reaction": "\U0001f44d", "reaction_target": "5"},
+            {"delete": ""},
         ):
             with pytest.raises(AdapterPermanentError):
                 await fake.deliver(

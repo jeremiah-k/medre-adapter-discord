@@ -49,6 +49,20 @@ script text), events of any other kind, unresolved or wrong-scope
 targets, extra relations, and the ``fallback_text`` strategy all keep
 the readable ``reacted <key> to <target>`` prose under
 ``fallback_applied="relation_reaction"``.
+
+**Native mutations.** A ``message.edited`` event whose single ``edit``
+relation is bound to a destination-scoped target renders the
+budget-checked replacement body plus ``edit`` (the destination
+snowflake); a ``message.deleted`` event whose bound ``delete`` relation
+is the event's only relation renders ``delete`` alone, with no body.
+Both are represented on the wire without inline
+``[edited]``/``[delete of: …]`` prose. Mutations never act on unproven
+targets: events of any other kind, unbound or out-of-scope facts, extra
+relations on deletes, and the ``fallback_text`` strategy keep the
+readable prose form, and core's delivery gate suppresses unbound
+mutations before rendering. When a mutation is the payload's native
+operation, a reply relation keeps its readable context in the body
+instead of emitting a second operation the delivery gate would refuse.
 """
 
 from __future__ import annotations
@@ -146,12 +160,38 @@ class DiscordRenderer:
 
         is_fallback = ctx.delivery_strategy == "fallback_text"
 
+        # A bound edit replaces the target message's body natively; a bound
+        # delete removes it. Mutations render natively only when the event
+        # kind matches the relation and the destination target resolves —
+        # core's delivery gate has already suppressed unbound mutations
+        # through the bound_owned proof, so the prose branches below are the
+        # honest degradation for strategy fallback rendering.
+        native_edit: tuple[EventRelation, str] | None = None
+        native_delete: tuple[EventRelation, str] | None = None
+        if not is_fallback and ctx.target_channel:
+            edits = [rel for rel in event.relations if rel.relation_type == "edit"]
+            deletes = [rel for rel in event.relations if rel.relation_type == "delete"]
+            if len(edits) == 1 and event.event_kind == EventKind.MESSAGE_EDITED:
+                edit_target = destination_native_message_id(
+                    edits[0], target_adapter, ctx.target_channel
+                )
+                if edit_target is not None:
+                    native_edit = (edits[0], edit_target)
+            elif (
+                len(deletes) == 1
+                and len(event.relations) == 1
+                and event.event_kind == EventKind.MESSAGE_DELETED
+            ):
+                delete_target = destination_native_message_id(
+                    deletes[0], target_adapter, ctx.target_channel
+                )
+                if delete_target is not None:
+                    native_delete = (deletes[0], delete_target)
         # Under direct delivery one reply relation may resolve to a
         # destination-scoped native message ID; everything else keeps the
-        # composed inline relation prose. A reaction renders natively only
-        # when it is the event's single relation and its target resolves in
-        # this destination: a reaction send carries no body text, so any
-        # other relation's readable context must keep the prose form.
+        # composed inline relation prose. When a mutation is the payload's
+        # native operation, the reply keeps its readable context in the body
+        # instead of emitting a second operation the delivery gate refuses.
         replies = [rel for rel in event.relations if rel.relation_type == "reply"]
         reply_relation = replies[0] if len(replies) == 1 else None
         native_reply_id: str | None = None
@@ -159,6 +199,8 @@ class DiscordRenderer:
             native_reply_id = destination_native_message_id(
                 reply_relation, target_adapter, ctx.target_channel
             )
+        if native_edit is not None or native_delete is not None:
+            native_reply_id = None
         # A reaction renders natively only when it is a reacted event's
         # single relation and its target resolves in this destination: a
         # reaction send carries no body text, so any other relation's or
@@ -167,6 +209,7 @@ class DiscordRenderer:
         if (
             not is_fallback
             and native_reply_id is None
+            and native_edit is None
             and ctx.target_channel
             and event.event_kind == EventKind.MESSAGE_REACTED
             and len(event.relations) == 1
@@ -189,6 +232,8 @@ class DiscordRenderer:
                 if reply_relation is not None and native_reply_id is not None
                 else ()
             ),
+            *(native_edit[:1] if native_edit is not None else ()),
+            *(native_delete[:1] if native_delete is not None else ()),
             *(native_reaction[:1] if native_reaction is not None else ()),
         )
         if represented:
@@ -264,21 +309,31 @@ class DiscordRenderer:
             raise ValueError("Discord text budget leaves no room for the message body")
 
         content: dict[str, object] = {}
-        if native_reaction is None:
-            content["text"] = text
-        else:
+        if native_reaction is not None:
             content["reaction"] = native_reaction[2]
             content["reaction_target"] = native_reaction[1]
+        elif native_delete is not None:
+            content["delete"] = native_delete[1]
+        else:
+            content["text"] = text
+        if native_edit is not None:
+            content["edit"] = native_edit[1]
         if native_reply_id is not None:
             content["reply"] = native_reply_id
             content["reply_must_exist"] = False
             content["mentions_reply"] = False
 
+        if native_delete is not None:
+            discord_operation = "delete_message"
+        elif native_edit is not None:
+            discord_operation = "edit_message"
+        elif native_reaction is not None:
+            discord_operation = "add_reaction"
+        else:
+            discord_operation = "create_message"
         metadata: dict[str, object] = {
             "renderer": self.name,
-            "discord_operation": (
-                "add_reaction" if native_reaction is not None else "create_message"
-            ),
+            "discord_operation": discord_operation,
             "original_length": original_length,
             "rendered_length": len(text),
             "max_text_chars": max_text_chars,

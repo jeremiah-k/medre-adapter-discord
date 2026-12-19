@@ -36,6 +36,10 @@ def gateway(monkeypatch):
                 ),
                 trigger_typing=AsyncMock(),
                 add_reaction=AsyncMock(),
+                edit_message=AsyncMock(
+                    return_value=SimpleNamespace(id=18446744073709551615, channel_id=11)
+                ),
+                delete_message=AsyncMock(),
             )
             self.start_error = None
 
@@ -1030,3 +1034,532 @@ async def test_reaction_payload_reaches_rest_and_ingests_reaction_adds(gateway):
         assert ctx.admit_inbound.await_count == 3
     finally:
         await adapter.stop()
+
+
+async def test_mutation_payloads_reach_rest_and_ingest_updates_deletes(gateway):
+    import hikari
+    from hikari import undefined
+    from medre.core.events.canonical import NativeRef
+
+    from medre.adapters.discord.session import DeleteRefused
+
+    bot, _ = gateway
+    ctx = context()
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(ctx)
+    try:
+        edited = await adapter.deliver(
+            RenderingResult(
+                "source",
+                "discord_bridge",
+                "11",
+                {"text": "Replacement body", "edit": "18446744073709551615"},
+            )
+        )
+        # An edit replaces its target in place: it reports no new native
+        # message identity.
+        assert edited.native_message_id is None
+        assert edited.native_channel_id == "11"
+        bot.rest.edit_message.assert_awaited_once_with(
+            11, 18446744073709551615, "Replacement body"
+        )
+
+        deleted = await adapter.deliver(
+            RenderingResult(
+                "source", "discord_bridge", "11", {"delete": "18446744073709551615"}
+            )
+        )
+        assert deleted.native_message_id is None
+        bot.rest.delete_message.assert_awaited_once_with(11, 18446744073709551615)
+
+        # An already-deleted message already holds the desired end state.
+        bot.rest.delete_message.side_effect = hikari.NotFoundError(
+            "http://loopback", {}, b"gone"
+        )
+        settled = await adapter.deliver(
+            RenderingResult("source", "discord_bridge", "11", {"delete": "51"})
+        )
+        assert settled.native_message_id is None
+        bot.rest.delete_message.side_effect = None
+
+        # A vanished edit target refuses permanently.
+        bot.rest.edit_message.side_effect = hikari.NotFoundError(
+            "http://loopback", {}, b"gone"
+        )
+        with pytest.raises(AdapterPermanentError, match="no longer exists"):
+            await adapter.deliver(
+                RenderingResult(
+                    "source",
+                    "discord_bridge",
+                    "11",
+                    {"text": "Replacement body", "edit": "51"},
+                )
+            )
+        bot.rest.edit_message.side_effect = None
+
+        edit_calls = bot.rest.edit_message.await_count
+        delete_calls = bot.rest.delete_message.await_count
+        for payload in (
+            {"text": "b", "edit": "12x"},
+            {"edit": "5"},
+            {"text": "   ", "edit": "5"},
+            {"text": "b", "edit": "5", "delete": "5"},
+            {"edit": "5", "reaction_target": "6"},
+            {"text": "b", "edit": "5", "mentions_reply": False},
+            {"delete": "5", "reply_must_exist": False},
+            {"delete": "5", "text": "carry-on prose"},
+            {"edit": "5", "reaction": "\U0001f44d", "reaction_target": "5"},
+        ):
+            with pytest.raises(AdapterPermanentError):
+                await adapter.deliver(
+                    RenderingResult("source", "discord_bridge", "11", payload)
+                )
+        assert bot.rest.edit_message.await_count == edit_calls
+        assert bot.rest.delete_message.await_count == delete_calls
+
+        # Inbound content edits map to canonical edited events.
+        update = SimpleNamespace(
+            channel_id=11,
+            message_id=51,
+            guild_id=42,
+            is_bot=False,
+            is_webhook=False,
+            content="Edited body",
+            author=SimpleNamespace(id=73, display_name="Example sender"),
+            message=SimpleNamespace(
+                timestamp=datetime.now(UTC),
+                edited_timestamp=datetime(2026, 12, 19, 12, 0, tzinfo=UTC),
+                member=None,
+                author=SimpleNamespace(id=73, display_name="Example sender"),
+                content="Edited body",
+            ),
+        )
+        await bot.listeners[hikari.GuildMessageUpdateEvent](update)
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        event = ctx.admit_inbound.await_args.args[0]
+        assert event.event_kind == "message.edited"
+        assert event.event_id == (
+            "discord:discord_bridge:11:51:edit:2026-12-19T12:00:00+00:00"
+        )
+        assert event.payload == {"text": "Edited body"}
+        assert event.relations[0].relation_type == "edit"
+        assert event.relations[0].target_native_ref == NativeRef(
+            "discord_bridge", "11", "51"
+        )
+
+        # Non-content updates, partial payloads, other bots' edits, and the
+        # relay bot's own edits stay silent.
+        silent_count = ctx.admit_inbound.await_count
+        for silent in (
+            SimpleNamespace(
+                channel_id=11,
+                message_id=51,
+                guild_id=42,
+                is_bot=False,
+                is_webhook=False,
+                content="Edited body",
+                author=update.author,
+                message=SimpleNamespace(
+                    timestamp=datetime.now(UTC),
+                    edited_timestamp=None,
+                    member=None,
+                    author=update.message.author,
+                    content="Edited body",
+                ),
+            ),
+            SimpleNamespace(
+                channel_id=11,
+                message_id=51,
+                guild_id=42,
+                is_bot=False,
+                is_webhook=False,
+                content="Edited body",
+                author=update.author,
+                message=SimpleNamespace(
+                    timestamp=datetime.now(UTC),
+                    edited_timestamp=update.message.edited_timestamp,
+                    member=None,
+                    author=SimpleNamespace(id=99, display_name="Relay"),
+                    content="Edited body",
+                ),
+            ),
+            SimpleNamespace(
+                channel_id=11,
+                message_id=51,
+                guild_id=42,
+                is_bot=False,
+                is_webhook=False,
+                content=None,
+                author=update.author,
+                message=SimpleNamespace(
+                    timestamp=update.message.timestamp,
+                    edited_timestamp=update.message.edited_timestamp,
+                    member=None,
+                    author=update.message.author,
+                    content=None,
+                ),
+            ),
+            # Partial updates deserialize absent fields as hikari's
+            # UNDEFINED; they carry no edit instant or author and stay
+            # silent instead of raising inside the listener.
+            SimpleNamespace(
+                channel_id=11,
+                message_id=51,
+                guild_id=42,
+                is_bot=False,
+                is_webhook=False,
+                content="Partial body",
+                author=undefined.UNDEFINED,
+                message=SimpleNamespace(
+                    timestamp=datetime.now(UTC),
+                    edited_timestamp=undefined.UNDEFINED,
+                    member=undefined.UNDEFINED,
+                    author=undefined.UNDEFINED,
+                    content="Partial body",
+                ),
+            ),
+            SimpleNamespace(
+                channel_id=11,
+                message_id=51,
+                guild_id=42,
+                is_bot=True,
+                is_webhook=False,
+                content="Bot body",
+                author=SimpleNamespace(id=77, display_name="Otherbot"),
+                message=SimpleNamespace(
+                    timestamp=datetime.now(UTC),
+                    edited_timestamp=datetime(2026, 12, 19, 13, 0, tzinfo=UTC),
+                    member=None,
+                    author=SimpleNamespace(id=77, display_name="Otherbot"),
+                    content="Bot body",
+                ),
+            ),
+            SimpleNamespace(
+                channel_id=11,
+                message_id=51,
+                guild_id=42,
+                is_bot=False,
+                is_webhook=True,
+                content="Webhook body",
+                author=SimpleNamespace(id=78, display_name="Hook"),
+                message=SimpleNamespace(
+                    timestamp=datetime.now(UTC),
+                    edited_timestamp=datetime(2026, 12, 19, 13, 0, tzinfo=UTC),
+                    member=None,
+                    author=SimpleNamespace(id=78, display_name="Hook"),
+                    content="Webhook body",
+                ),
+            ),
+        ):
+            await bot.listeners[hikari.GuildMessageUpdateEvent](silent)
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        assert ctx.admit_inbound.await_count == silent_count
+
+        # Inbound deletes map to canonical deleted events with a stable id.
+        await bot.listeners[hikari.GuildMessageDeleteEvent](
+            SimpleNamespace(channel_id=11, message_id=52, guild_id=42)
+        )
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        deleted_event = ctx.admit_inbound.await_args.args[0]
+        assert deleted_event.event_kind == "message.deleted"
+        assert deleted_event.event_id == "discord:discord_bridge:11:52:delete"
+        assert deleted_event.payload == {}
+        assert deleted_event.relations[0].relation_type == "delete"
+        assert deleted_event.relations[0].target_native_ref == NativeRef(
+            "discord_bridge", "11", "52"
+        )
+
+        # A delete the relay performed itself is an echo, not a new event.
+        await adapter.deliver(
+            RenderingResult("source", "discord_bridge", "11", {"delete": "53"})
+        )
+        bot.rest.delete_message.reset_mock()
+        await bot.listeners[hikari.GuildMessageDeleteEvent](
+            SimpleNamespace(channel_id=11, message_id=53, guild_id=42)
+        )
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        assert ctx.admit_inbound.await_args.args[0].event_id == (deleted_event.event_id)
+
+        # The echo is remembered before the REST call: a MESSAGE_DELETE that
+        # lands before the delete response is still the relay's own echo.
+        echo_count = ctx.admit_inbound.await_count
+
+        async def echo_first(channel, message_id):
+            await bot.listeners[hikari.GuildMessageDeleteEvent](
+                SimpleNamespace(channel_id=11, message_id=54, guild_id=42)
+            )
+
+        bot.rest.delete_message.side_effect = echo_first
+        await adapter.deliver(
+            RenderingResult("source", "discord_bridge", "11", {"delete": "54"})
+        )
+        bot.rest.delete_message.side_effect = None
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        assert ctx.admit_inbound.await_count == echo_count
+
+        # A delete Discord refuses removes nothing, so the echo slot is
+        # released: a later delete of that message by another actor is
+        # admitted as a canonical deleted event.
+        bot.rest.delete_message.side_effect = hikari.ForbiddenError(
+            "http://loopback", {}, b"denied"
+        )
+        with pytest.raises(DeleteRefused, match="rejected the delete"):
+            await adapter.deliver(
+                RenderingResult("source", "discord_bridge", "11", {"delete": "55"})
+            )
+        bot.rest.delete_message.side_effect = None
+        await bot.listeners[hikari.GuildMessageDeleteEvent](
+            SimpleNamespace(channel_id=11, message_id=55, guild_id=42)
+        )
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        assert ctx.admit_inbound.await_args.args[0].event_id == (
+            "discord:discord_bridge:11:55:delete"
+        )
+        refused_count = ctx.admit_inbound.await_count
+
+        # Unknown delete acceptance keeps the echo suppressed: if Discord
+        # performed the delete, its echo is the relay's own.
+        bot.rest.delete_message.side_effect = TimeoutError("example-secret")
+        with pytest.raises(
+            AdapterPermanentError, match="acceptance is unknown"
+        ) as error:
+            await adapter.deliver(
+                RenderingResult("source", "discord_bridge", "11", {"delete": "56"})
+            )
+        assert "example-secret" not in str(error.value)
+        bot.rest.delete_message.side_effect = None
+        await bot.listeners[hikari.GuildMessageDeleteEvent](
+            SimpleNamespace(channel_id=11, message_id=56, guild_id=42)
+        )
+        async with asyncio.timeout(1):
+            await adapter._queue.join()
+        assert ctx.admit_inbound.await_count == refused_count
+    finally:
+        await adapter.stop()
+
+
+async def test_native_operation_wire_shapes_over_loopback(monkeypatch):
+    """Edits, deletes, reactions, and typing pulse hit their REST routes
+    with the exact wire shapes Discord defines."""
+    import json
+    import sys
+    import zlib
+    from base64 import b64encode
+    from importlib import import_module
+
+    import hikari
+    from aiohttp import web
+
+    bot_id = "123456789012345678"
+    token = f"{b64encode(bot_id.encode()).decode()}.fixture.fixture"
+    edits = []
+    deletes = []
+    typing_pulses = []
+    reactions = []
+
+    def user(user_id, *, bot=False):
+        return {
+            "id": user_id,
+            "username": "fixture",
+            "discriminator": "0",
+            "avatar": None,
+            "bot": bot,
+            "mfa_enabled": False,
+            "flags": 0,
+        }
+
+    def message(message_id):
+        return {
+            "id": message_id,
+            "channel_id": "11",
+            "guild_id": "4",
+            "author": user(bot_id, bot=True),
+            "content": "Replacement body",
+            "timestamp": datetime.now(UTC).isoformat(),
+            "edited_timestamp": datetime.now(UTC).isoformat(),
+            "tts": False,
+            "pinned": False,
+            "type": 0,
+            "flags": 0,
+            "attachments": [],
+            "embeds": [],
+            "mention_everyone": False,
+        }
+
+    async def gateway_settings(request):
+        host = request.host
+        return web.json_response(
+            {
+                "url": f"ws://{host}/gateway",
+                "shards": 1,
+                "session_start_limit": {
+                    "total": 10,
+                    "remaining": 10,
+                    "reset_after": 1000,
+                    "max_concurrency": 1,
+                },
+            }
+        )
+
+    async def fetch_channel(request):
+        return web.json_response(
+            {
+                "id": "11",
+                "type": 0,
+                "guild_id": "4",
+                "name": "fixture",
+                "permission_overwrites": [],
+                "topic": None,
+                "position": 0,
+            }
+        )
+
+    async def edit_message(request):
+        assert request.headers["Authorization"] == f"Bot {token}"
+        assert request.match_info["message"] == "18446744073709551615"
+        edits.append(await request.json())
+        return web.json_response(message("18446744073709551615"))
+
+    async def delete_message(request):
+        assert request.match_info["message"] == "18446744073709551615"
+        deletes.append(request.rel_url.raw_path)
+        return web.Response(status=204)
+
+    async def trigger_typing(request):
+        typing_pulses.append(request.rel_url.raw_path)
+        return web.Response(status=204)
+
+    async def add_reaction(request):
+        reactions.append(request.rel_url.raw_path)
+        return web.Response(status=204)
+
+    def encode_for(compression):
+        if compression == "zlib-stream":
+            compressor = zlib.compressobj()
+
+            def deflate(raw):
+                return compressor.compress(raw) + compressor.flush(zlib.Z_SYNC_FLUSH)
+
+            return deflate
+        assert compression == "zstd-stream"
+        module_name = (
+            "compression.zstd" if sys.version_info >= (3, 14) else "backports.zstd"
+        )
+        compressor = import_module(module_name).ZstdCompressor()
+        return lambda raw: compressor.compress(raw, compressor.FLUSH_BLOCK)
+
+    async def websocket(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        encode = encode_for(request.query["compress"])
+
+        async def push(payload):
+            await ws.send_bytes(encode(json.dumps(payload).encode()))
+
+        await push({"op": 10, "d": {"heartbeat_interval": 30_000}})
+        while True:
+            frame = await ws.receive()
+            hello = json.loads(frame.data)
+            if hello["op"] != 1:
+                break
+            await push({"op": 11, "d": None})
+        await push(
+            {
+                "op": 0,
+                "t": "READY",
+                "s": 1,
+                "d": {
+                    "v": 10,
+                    "resume_gateway_url": f"ws://{request.host}/gateway",
+                    "session_id": "fixture-session",
+                    "user": user(bot_id, bot=True),
+                    "guilds": [],
+                    "application": {"id": bot_id, "flags": 0},
+                },
+            }
+        )
+        async for frame in ws:
+            if json.loads(frame.data)["op"] == 1:
+                await push({"op": 11, "d": None})
+        return ws
+
+    server = web.Application()
+    server.router.add_get("/gateway/bot", gateway_settings)
+    server.router.add_get("/channels/{channel}", fetch_channel)
+    server.router.add_patch("/channels/{channel}/messages/{message}", edit_message)
+    server.router.add_delete("/channels/{channel}/messages/{message}", delete_message)
+    server.router.add_post("/channels/{channel}/typing", trigger_typing)
+    server.router.add_put(
+        "/channels/{channel}/messages/{message}/reactions/{emoji}/@me", add_reaction
+    )
+    server.router.add_get("/gateway", websocket)
+    runner = web.AppRunner(server, shutdown_timeout=1)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        port = runner.addresses[0][1]
+        gateway_bot = hikari.GatewayBot
+
+        def loopback_gateway(token, **kwargs):
+            return gateway_bot(token, rest_url=f"http://127.0.0.1:{port}", **kwargs)
+
+        monkeypatch.setattr(hikari, "GatewayBot", loopback_gateway)
+        adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), token))
+        await adapter.start(context())
+        try:
+            from medre.core.contracts.typing import TypingTarget, TypingUpdate
+
+            edited = await adapter.deliver(
+                RenderingResult(
+                    "source",
+                    "discord_bridge",
+                    "11",
+                    {"text": "Replacement body", "edit": "18446744073709551615"},
+                )
+            )
+            # In-place edits keep the target's native identity.
+            assert edited.native_message_id is None
+            # The bot-wide no-mention policy rides the edit exactly as it
+            # rides a create.
+            assert edits == [
+                {"content": "Replacement body", "allowed_mentions": {"parse": []}}
+            ]
+
+            deleted = await adapter.deliver(
+                RenderingResult(
+                    "source", "discord_bridge", "11", {"delete": "18446744073709551615"}
+                )
+            )
+            assert deleted.native_message_id is None
+            assert deletes == ["/channels/11/messages/18446744073709551615"]
+
+            await adapter.deliver(
+                RenderingResult(
+                    "source",
+                    "discord_bridge",
+                    "11",
+                    {
+                        "reaction": "\U0001f44d",
+                        "reaction_target": "18446744073709551615",
+                    },
+                )
+            )
+            assert reactions == [
+                "/channels/11/messages/18446744073709551615/reactions/"
+                "%F0%9F%91%8D/@me"
+            ]
+
+            await adapter.send_typing(
+                TypingUpdate(TypingTarget("discord_bridge", "11"), 10)
+            )
+            assert typing_pulses == ["/channels/11/typing"]
+        finally:
+            await adapter.stop()
+    finally:
+        await runner.cleanup()

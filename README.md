@@ -47,8 +47,11 @@ composing members in allowed channels feed the relay's transient typing
 state, and routes that forward typing pulse the native indicator. A reaction
 whose emoji and target message both resolve in the destination channel is
 attached natively, and members reacting in allowed channels feed the relay's
-canonical reactions. Edits, deletes, and attachments remain outside this
-release.
+canonical reactions. Edits and deletes deliver natively against one of the
+relay's own earlier messages in the destination channel — core proves that
+ownership before the adapter touches anything — and native edits, deletions,
+and reaction additions in allowed channels feed the relay's canonical events.
+Attachments remain outside this release.
 
 A message relayed from a Matrix room can appear as `[MA] River: See you at six`. Add an
 `origin_label` to the source adapter to show a name like `[MA] River/Workshop:`.

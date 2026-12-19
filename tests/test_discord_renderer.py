@@ -299,6 +299,154 @@ async def test_reaction_prose_shares_the_char_budget(renderer):
     assert result.metadata["truncated"] is True
 
 
+def mutation(
+    kind: str,
+    *,
+    text: str | None = "Hello from Matrix",
+    ref: NativeRef | None = None,
+    fact: RelationTargetFact | None = None,
+    fallback_text: str | None = "Earlier topic",
+) -> CanonicalEvent:
+    relation = EventRelation(
+        relation_type=kind,
+        target_event_id="canonical-target",
+        target_native_ref=ref,
+        key=None,
+        fallback_text=fallback_text,
+        target_fact=fact,
+    )
+    payload: dict[str, object] = {}
+    if text is not None:
+        payload["text"] = text
+    return replace_event(
+        message(),
+        event_kind=(
+            EventKind.MESSAGE_EDITED if kind == "edit" else EventKind.MESSAGE_DELETED
+        ),
+        payload=payload,
+        relations=(relation,),
+    )
+
+
+async def test_bound_edit_renders_the_native_payload(renderer):
+    event = mutation("edit", ref=NativeRef(TARGET, CHANNEL, "111"))
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert result.payload["text"] == "[MA] River: Hello from Matrix"
+    assert result.payload["edit"] == "111"
+    assert "[edited]" not in result.payload["text"]
+    assert "[edit of" not in result.payload["text"]
+    assert result.fallback_applied is None
+    assert result.metadata["discord_operation"] == "edit_message"
+
+
+async def test_bound_owned_fact_renders_the_native_edit(renderer):
+    fact = RelationTargetFact(
+        status="bound_owned",
+        adapter=TARGET,
+        native_channel_id=CHANNEL,
+        native_message_id="222",
+    )
+    result = await render(renderer, mutation("edit", fact=fact), target_channel=CHANNEL)
+    assert result.payload["edit"] == "222"
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["edit", "delete"],
+)
+async def test_only_mutation_events_render_a_native_mutation(renderer, kind):
+    # An event of another kind that carries a bound mutation relation keeps
+    # the readable prose; a native artifact cannot be driven by a relation
+    # alone.
+    event = replace_event(
+        mutation(kind, text=None, ref=NativeRef(TARGET, CHANNEL, "111")),
+        event_kind="message.created",
+    )
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert set(result.payload) == {"text"}
+    assert f"[{kind} of: Earlier topic]" in result.payload["text"]
+    assert result.fallback_applied == f"relation_{kind}"
+
+
+async def test_an_edit_suppresses_the_native_reply_and_keeps_its_context(renderer):
+    # One mutation is the payload's native operation; the reply keeps its
+    # readable context in the edited body instead of a second operation the
+    # delivery gate refuses.
+    event = replace_event(
+        mutation("edit", ref=NativeRef(TARGET, CHANNEL, "111")),
+        relations=(
+            reply(ref=NativeRef(TARGET, CHANNEL, "222")).relations[0],
+            mutation("edit", ref=NativeRef(TARGET, CHANNEL, "111")).relations[0],
+        ),
+    )
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert set(result.payload) == {"text", "edit"}
+    assert "[replying to: Earlier topic]" in result.payload["text"]
+    assert result.payload["edit"] == "111"
+    assert result.fallback_applied == "relation_reply"
+
+
+async def test_bound_delete_renders_the_native_payload(renderer):
+    event = mutation("delete", text=None, ref=NativeRef(TARGET, CHANNEL, "111"))
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert result.payload == {"delete": "111"}
+    assert result.fallback_applied is None
+    assert result.metadata["discord_operation"] == "delete_message"
+    assert not any(key.startswith("relay_prefix_") for key in result.metadata)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["edit", "delete"],
+)
+async def test_unbound_mutations_keep_readable_prose(renderer, kind):
+    result = await render(
+        renderer,
+        mutation(kind, text=None if kind == "delete" else None),
+        target_channel=CHANNEL,
+    )
+    assert set(result.payload) == {"text"}
+    assert f"[{kind} of: Earlier topic]" in result.payload["text"]
+    assert result.fallback_applied == f"relation_{kind}"
+
+
+async def test_out_of_scope_mutation_fact_keeps_readable_prose(renderer):
+    event = mutation(
+        "edit",
+        fact=RelationTargetFact(
+            status="out_of_scope",
+            adapter=TARGET,
+            native_channel_id=CHANNEL,
+            native_message_id="111",
+        ),
+    )
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert "edit" not in result.payload
+    assert result.fallback_applied == "relation_edit"
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["edit", "delete"],
+)
+async def test_fallback_strategy_never_emits_the_native_mutation(renderer, kind):
+    event = mutation(kind, text=None, ref=NativeRef(TARGET, CHANNEL, "111"))
+    result = await render(
+        renderer, event, target_channel=CHANNEL, delivery_strategy="fallback_text"
+    )
+    assert set(result.payload) == {"text"}
+    assert result.fallback_applied == "strategy_fallback_text"
+    assert result.metadata["strategy_relation_type"] == kind
+
+
+async def test_kind_marker_survives_without_a_mutation_relation(renderer):
+    event = replace_event(
+        message(), event_kind=EventKind.MESSAGE_EDITED, payload={"text": "New body"}
+    )
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert result.payload["text"] == "[MA] River: [edited] New body"
+
+
 async def test_fallback_strategy_never_emits_the_native_payload(renderer):
     event = reply(ref=NativeRef(TARGET, CHANNEL, "111"))
     result = await render(

@@ -141,6 +141,96 @@ def reaction_event(
     )
 
 
+def edit_event(
+    adapter_id: str,
+    *,
+    channel: str,
+    message_id: str,
+    text: str,
+    timestamp: datetime,
+    guild_id: str,
+    author_id: str,
+    author_name: str | None = None,
+) -> CanonicalEvent:
+    """One content edit of a stored native message.
+
+    The edited-at instant names the deterministic event identity, so
+    Gateway redelivery of the same edit collapses onto one event while
+    distinct edits of one message stay distinct events. The edit mints no
+    native ref of its own: the (adapter, channel, message) triple must
+    keep binding uniquely to the original message event, and nothing in
+    the Gateway can address an edit instance natively.
+    """
+    native: dict[str, object] = {
+        "schema_version": 1,
+        "guild_id": guild_id,
+        "author_id": author_id,
+    }
+    if author_name:
+        native["author_name"] = author_name
+    return CanonicalEvent(
+        event_id=f"discord:{adapter_id}:{channel}:{message_id}:edit:{timestamp.isoformat()}",
+        event_kind=EventKind.MESSAGE_EDITED,
+        schema_version=1,
+        timestamp=timestamp,
+        source_adapter=adapter_id,
+        source_transport_id="discord",
+        source_channel_id=channel,
+        parent_event_id=None,
+        lineage=(),
+        relations=(
+            EventRelation(
+                relation_type="edit",
+                target_event_id=None,
+                target_native_ref=NativeRef(adapter_id, channel, message_id),
+                key=None,
+                fallback_text=None,
+            ),
+        ),
+        payload={"text": text},
+        metadata=EventMetadata(native=NativeMetadata(data={"discord": native})),
+        source_native_ref=None,
+    )
+
+
+def delete_event(
+    adapter_id: str,
+    *,
+    channel: str,
+    message_id: str,
+    timestamp: datetime,
+    guild_id: str,
+) -> CanonicalEvent:
+    """One native message deletion, deterministic and idempotent per id."""
+    return CanonicalEvent(
+        event_id=f"discord:{adapter_id}:{channel}:{message_id}:delete",
+        event_kind=EventKind.MESSAGE_DELETED,
+        schema_version=1,
+        timestamp=timestamp,
+        source_adapter=adapter_id,
+        source_transport_id="discord",
+        source_channel_id=channel,
+        parent_event_id=None,
+        lineage=(),
+        relations=(
+            EventRelation(
+                relation_type="delete",
+                target_event_id=None,
+                target_native_ref=NativeRef(adapter_id, channel, message_id),
+                key=None,
+                fallback_text=None,
+            ),
+        ),
+        payload={},
+        metadata=EventMetadata(
+            native=NativeMetadata(
+                data={"discord": {"schema_version": 1, "guild_id": guild_id}}
+            )
+        ),
+        source_native_ref=NativeRef(adapter_id, channel, f"{message_id}:delete"),
+    )
+
+
 def fake_event(
     adapter_id: str,
     text: str,

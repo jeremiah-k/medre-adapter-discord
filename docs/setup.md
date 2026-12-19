@@ -91,8 +91,10 @@ Send a text message in each direction using human accounts. Send a message
 from a second Discord channel where the bot can read and confirm it stays
 there.
 
-The bot ignores bot and webhook messages. Direct messages, threads and forum
-posts are outside the route's scope.
+Human members' text messages, content edits, and reaction additions in the
+allowed channels feed the relay. The bot ignores bot and webhook accounts:
+their messages, edits, reactions, and typing never enter the route. Direct
+messages, threads and forum posts are outside the route's scope.
 
 Gateway resume can redeliver a message. MEDRE deduplicates it by native
 channel and message ID.

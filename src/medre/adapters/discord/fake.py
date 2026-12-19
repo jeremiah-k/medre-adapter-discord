@@ -99,9 +99,20 @@ class FakeDiscordAdapter(AdapterContract):
         # Share the real adapter's payload gate so both refuse the same
         # malformed payloads.
         operation = validate_native_payload(result.payload)
-        # A native reaction leaves its target in place and mints no new
-        # native message identity; text-bearing sends mint fresh ids that
-        # round-trip as later relation targets.
+        text = result.payload.get("text")
+        if operation is None or operation.kind in ("reply", "edit"):
+            limit = CAPABILITIES.max_text_chars
+            if (
+                not isinstance(text, str)
+                or not text.strip()
+                or (limit and len(text) > limit)
+            ):
+                raise AdapterPermanentError(
+                    "Discord requires one nonempty text message of at most 2000 characters"
+                )
+        # A native reaction, edit, or delete leaves its target in place and
+        # mints no new native message identity; text-bearing sends mint
+        # fresh ids that round-trip as targets.
         if operation is None or operation.kind == "reply":
             native_id = _next_native_id(self.adapter_id)
         else:

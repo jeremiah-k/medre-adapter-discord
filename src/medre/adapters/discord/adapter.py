@@ -28,7 +28,7 @@ from medre.core.ingress.types import DurableIngressDeferredError
 from medre.core.rendering.renderer import RenderingResult
 
 from .config import DiscordConfig, parse_channel
-from .events import message_event, reaction_event
+from .events import delete_event, edit_event, message_event, reaction_event
 from .profile import CAPABILITIES, VERSION
 
 if TYPE_CHECKING:
@@ -37,6 +37,10 @@ if TYPE_CHECKING:
 INGRESS_CAPACITY = 128
 INGRESS_RETRY_BUDGET = 1.0
 INGRESS_RETRY_INTERVAL = 0.05
+
+# Gateway delete events carry no author, so the relay remembers the native
+# ids its own delete operations touched; the echo never becomes an event.
+_RELAY_DELETE_MEMORY = 256
 
 # One inbound composing pulse is relayed with Discord's own indicator
 # lifetime; it expires without a release message.
@@ -52,10 +56,14 @@ _REPLY_FLAGS = ("reply_must_exist", "mentions_reply")
 _PLAIN_KEYS = frozenset({"text"})
 _REPLY_KEYS = frozenset({"text", "reply", *_REPLY_FLAGS})
 _REACTION_KEYS = frozenset({"reaction", "reaction_target"})
-_PAYLOAD_KEYS = _PLAIN_KEYS | _REPLY_KEYS | _REACTION_KEYS
+_EDIT_KEYS = frozenset({"text", "edit"})
+_DELETE_KEYS = frozenset({"delete"})
+_PAYLOAD_KEYS = _PLAIN_KEYS | _REPLY_KEYS | _REACTION_KEYS | _EDIT_KEYS | _DELETE_KEYS
 _OPERATION_KEYS: dict[str, frozenset[str]] = {
     "reply": _REPLY_KEYS,
     "reaction": _REACTION_KEYS,
+    "edit": _EDIT_KEYS,
+    "delete": _DELETE_KEYS,
 }
 
 # A reaction key travels verbatim as a Discord emoji token; anything
@@ -67,7 +75,7 @@ _EMOJI_TOKEN_MAX_CHARS = 128
 class NativeOperation:
     """One native payload operation carried by a rendered payload."""
 
-    kind: Literal["reply", "reaction"]
+    kind: Literal["reply", "reaction", "edit", "delete"]
     target: str
     key: str | None = None
 
@@ -140,7 +148,9 @@ def validate_native_payload(payload: dict[str, object]) -> NativeOperation | Non
         raise AdapterPermanentError(
             f"Discord payload carries unexpected keys: {', '.join(sorted(foreign))}"
         )
-    operations = [key for key in ("reply", "reaction") if key in payload]
+    operations = [
+        key for key in ("reply", "reaction", "edit", "delete") if key in payload
+    ]
     reply = payload.get("reply")
     if reply is not None and snowflake_target(reply) is None:
         raise AdapterPermanentError(
@@ -183,6 +193,8 @@ def validate_native_payload(payload: dict[str, object]) -> NativeOperation | Non
                 "Discord reply_must_exist and mentions_reply must be false"
             )
         return NativeOperation("reply", reply)
+    if operation in ("edit", "delete"):
+        return validate_mutation_target(payload, operation)
     if "reaction" not in payload or "reaction_target" not in payload:
         raise AdapterPermanentError(
             "Discord reaction payload requires reaction and reaction_target"
@@ -198,6 +210,22 @@ def validate_native_payload(payload: dict[str, object]) -> NativeOperation | Non
             "Discord reaction target must be a positive snowflake string"
         )
     return NativeOperation("reaction", target, key=key)
+
+
+def validate_mutation_target(payload: dict[str, object], op: str) -> NativeOperation:
+    """Validate one edit/delete target; the payload carries no other keys."""
+    target = snowflake_target(payload.get(op))
+    if target is None:
+        raise AdapterPermanentError(
+            f"Discord {op} target must be a positive snowflake string"
+        )
+    if op == "delete" and "text" in payload:
+        raise AdapterPermanentError("Discord delete payload carries no text")
+    if op == "edit" and not isinstance(payload.get("text"), str):
+        raise AdapterPermanentError(
+            "Discord edit payload requires edit and a text replacement body"
+        )
+    return NativeOperation(op, target)
 
 
 def send_nonce(
@@ -240,6 +268,7 @@ class DiscordAdapter(AdapterContract):
         self._accepting = False
         self._ingress_error = False
         self._dropped = 0
+        self._relay_deleted: dict[str, None] = {}
 
     async def start(self, ctx: AdapterContext) -> None:
         from .session import DiscordSession, startup_reason
@@ -261,6 +290,8 @@ class DiscordAdapter(AdapterContract):
                 ctx.logger,
                 on_typing=self._on_typing,
                 on_reaction=self._on_reaction,
+                on_edit=self._on_edit,
+                on_delete=self._on_delete,
             )
             await self._session.start()
             self._ingress = asyncio.create_task(
@@ -310,6 +341,55 @@ class DiscordAdapter(AdapterContract):
             self._queue.put_nowait(event)
         except asyncio.QueueFull:
             self._dropped += 1
+
+    def _remember_relay_delete(self, message_id: str) -> None:
+        self._relay_deleted[message_id] = None
+        while len(self._relay_deleted) > _RELAY_DELETE_MEMORY:
+            del self._relay_deleted[next(iter(self._relay_deleted))]
+
+    def _forget_relay_delete(self, message_id: str) -> None:
+        """Drop one remembered delete Discord definitively refused."""
+        self._relay_deleted.pop(message_id, None)
+
+    def _on_edit(
+        self,
+        channel: str,
+        message_id: str,
+        text: str,
+        edited_at: datetime,
+        guild_id: str,
+        author_id: str,
+        author_name: str | None,
+    ) -> None:
+        """Map one native content edit onto its canonical edited event."""
+        if not self._accepting or self.ctx is None:
+            return
+        event = edit_event(
+            self.adapter_id,
+            channel=channel,
+            message_id=message_id,
+            text=text,
+            timestamp=edited_at,
+            guild_id=guild_id,
+            author_id=author_id,
+            author_name=author_name,
+        )
+        self._admit(event)
+
+    def _on_delete(self, channel: str, message_id: str, guild_id: str) -> None:
+        """Map one native message delete onto its canonical deleted event."""
+        if not self._accepting or self.ctx is None:
+            return
+        if message_id in self._relay_deleted:
+            return
+        event = delete_event(
+            self.adapter_id,
+            channel=channel,
+            message_id=message_id,
+            timestamp=self.ctx.clock(),
+            guild_id=guild_id,
+        )
+        self._admit(event)
 
     def _on_reaction(
         self,
@@ -464,7 +544,7 @@ class DiscordAdapter(AdapterContract):
         channel = parse_channel(result.target_channel)
         operation = validate_native_payload(result.payload)
         text = result.payload.get("text")
-        if operation is None or operation.kind == "reply":
+        if operation is None or operation.kind in ("reply", "edit"):
             limit = CAPABILITIES.max_text_chars
             if (
                 not isinstance(text, str)
@@ -478,6 +558,8 @@ class DiscordAdapter(AdapterContract):
             text = None
         if self._session is None or not self._accepting:
             raise AdapterSendError("Discord session is unavailable")
+        from .session import DeleteRefused
+
         provenance = result.attempt_provenance
         ctx = self.ctx
         sink = ctx.report_delivery_feedback if ctx is not None else None
@@ -490,6 +572,26 @@ class DiscordAdapter(AdapterContract):
                     send_nonce(result, channel, text, reply_target),
                     reply=reply_target,
                 )
+            elif operation.kind == "edit":
+                # An edit replaces the target in place and mints no new
+                # native message identity of its own.
+                await self._session.edit_message(channel, operation.target, text or "")
+                native_id = None
+            elif operation.kind == "delete":
+                # A delete the relay performed itself echoes back as a
+                # Gateway event without an author; remember the target before
+                # the call, because the echo can arrive before the HTTP
+                # response does.
+                self._remember_relay_delete(operation.target)
+                try:
+                    await self._session.delete_message(channel, operation.target)
+                except DeleteRefused:
+                    # Discord refused and nothing was removed; a later delete
+                    # of the same message by another actor must still be
+                    # admitted as a canonical deleted event.
+                    self._forget_relay_delete(operation.target)
+                    raise
+                native_id = None
             else:
                 # A reaction attaches to the target in place and mints no
                 # new native message identity of its own.
