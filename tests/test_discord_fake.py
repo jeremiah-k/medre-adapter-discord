@@ -119,6 +119,24 @@ async def test_fake_delivers_the_native_reply_payload():
         await fake.stop()
 
 
+async def test_fake_deliver_refuses_destinations_outside_the_allowlist():
+    # Parity with the real adapter's destination gate: the fake refuses the
+    # same misrouted deliveries instead of accepting every channel.
+    fake = FakeDiscordAdapter("discord_bridge", channel_allowlist=(SAMPLE_CHANNEL,))
+    await fake.start(context())
+    try:
+        handoff = await fake.deliver(
+            RenderingResult("source", "discord_bridge", SAMPLE_CHANNEL, {"text": "hi"})
+        )
+        assert handoff.native_channel_id == SAMPLE_CHANNEL
+        with pytest.raises(AdapterPermanentError, match="allowed channel"):
+            await fake.deliver(
+                RenderingResult("source", "discord_bridge", "999", {"text": "hi"})
+            )
+    finally:
+        await fake.stop()
+
+
 async def test_durable_admission_creates_the_edit_without_a_native_ref(tmp_path):
     """An edit event claims no (adapter, channel, message) identity.
 
@@ -279,6 +297,25 @@ async def test_fake_send_typing_mirrors_real_lifecycle_guards():
             await fake.send_typing(
                 TypingUpdate(TypingTarget("other_bridge", SAMPLE_CHANNEL), 10)
             )
+    finally:
+        await fake.stop()
+
+
+async def test_fake_send_typing_ignores_clears_like_the_real_adapter():
+    from medre.core.contracts.typing import TypingTarget, TypingUpdate
+
+    # The real adapter satisfies a clear before any native call; the fake
+    # must record nothing for it, matching the telegram fake's semantics.
+    fake = FakeDiscordAdapter("discord_bridge")
+    await fake.start(context())
+    try:
+        clear = TypingUpdate(TypingTarget("discord_bridge", SAMPLE_CHANNEL), 0)
+        await fake.send_typing(clear)
+        assert fake.last_typing is None
+        pulse = TypingUpdate(TypingTarget("discord_bridge", SAMPLE_CHANNEL), 10)
+        await fake.send_typing(pulse)
+        assert fake.last_typing is pulse
+        assert fake.last_typing.typing is True
     finally:
         await fake.stop()
 

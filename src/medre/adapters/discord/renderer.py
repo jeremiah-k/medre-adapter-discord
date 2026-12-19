@@ -108,6 +108,18 @@ _TEXT_RENDERER = TextRenderer()
 TEXT_CHARS_LIMIT = 2_000
 
 
+def _mutation_fact_bound_owned(relation: EventRelation) -> bool:
+    """Whether the relation carries a ``bound_owned`` destination fact.
+
+    ``bound`` is referential authority, not mutation authority, and core's
+    resolver accepts either bound status, so the renderer checks the fact
+    status itself instead of leaning on core's Phase 2.75 gate alone: a
+    native edit or delete must be proven owned, never merely referenced.
+    """
+    fact = relation.target_fact
+    return fact is not None and fact.status == "bound_owned"
+
+
 class DiscordRenderer:
     """Renderer for Discord channel targets.
 
@@ -163,9 +175,11 @@ class DiscordRenderer:
         # A bound edit replaces the target message's body natively; a bound
         # delete removes it. Mutations render natively only when the event
         # kind matches the relation and a bound_owned fact proves the
-        # destination target: require_fact makes the renderer refuse a bare
-        # ref itself instead of leaning on core's Phase 2.75 gate alone, so
-        # the prose branches below stay the honest degradation.
+        # destination target: require_fact refuses the factless bare ref,
+        # and the explicit bound_owned status check refuses a merely bound
+        # fact — referential authority, not mutation authority. Neither
+        # check leans on core's Phase 2.75 gate alone, so the prose branches
+        # below stay the honest degradation.
         native_edit: tuple[EventRelation, str] | None = None
         native_delete: tuple[EventRelation, str] | None = None
         if not is_fallback and ctx.target_channel:
@@ -175,7 +189,7 @@ class DiscordRenderer:
                 edit_target = destination_native_message_id(
                     edits[0], target_adapter, ctx.target_channel, require_fact=True
                 )
-                if edit_target is not None:
+                if edit_target is not None and _mutation_fact_bound_owned(edits[0]):
                     native_edit = (edits[0], edit_target)
             elif (
                 len(deletes) == 1
@@ -185,7 +199,7 @@ class DiscordRenderer:
                 delete_target = destination_native_message_id(
                     deletes[0], target_adapter, ctx.target_channel, require_fact=True
                 )
-                if delete_target is not None:
+                if delete_target is not None and _mutation_fact_bound_owned(deletes[0]):
                     native_delete = (deletes[0], delete_target)
         # Under direct delivery one reply relation may resolve to a
         # destination-scoped native message ID; everything else keeps the

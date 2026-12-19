@@ -40,17 +40,21 @@ relay prefix. The adapter also respects the route's byte budget. It supports
 regular server text channels listed in the configuration. Direct messages,
 threads, and forum posts are outside its scope.
 
-A reply target that core binds to the destination channel is delivered as a
-native Discord reply; it never pings the original author, and a vanished
+Replies and reactions deliver natively when their target resolves in the
+destination channel — including from the raw native reference alone, with
+no core binding fact. Allowing those raw referential targets is this
+adapter's declared policy: an exact adapter-and-channel match drives the
+native form, while a negative or out-of-scope binding degrades to readable
+prose. A native reply never pings the original author, and a vanished
 target sends as a plain message. Typing is relayed in both directions:
 composing members in allowed channels feed the relay's transient typing
-state, and routes that forward typing pulse the native indicator. A reaction
-whose emoji and target message both resolve in the destination channel is
-attached natively, and members reacting in allowed channels feed the relay's
-canonical reactions. Edits and deletes deliver natively against one of the
-relay's own earlier messages in the destination channel — core proves that
-ownership before the adapter touches anything — and native edits, deletions,
-and reaction additions in allowed channels feed the relay's canonical events.
+state, and routes that forward typing pulse the native indicator. Members
+reacting in allowed channels feed the relay's canonical reactions. Edits
+and deletes are stricter: they deliver natively only against one of the
+relay's own earlier messages in the destination channel, proven by a
+`bound_owned` binding fact that the renderer re-checks itself before the
+adapter touches anything — and native edits, deletions, and reaction
+additions in allowed channels feed the relay's canonical events.
 Attachments remain outside this release.
 
 A message relayed from a Matrix room can appear as `[MA] River: See you at six`. Add an

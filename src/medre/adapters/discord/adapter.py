@@ -136,6 +136,16 @@ def is_discord_emoji_token(key: object) -> bool:
     return has_symbol
 
 
+def validate_destination(target_channel: object, allowlist: tuple[str, ...]) -> None:
+    """Refuse a delivery destination outside the configured channel allowlist.
+
+    Shared by the real adapter and the offline fake so both refuse the same
+    misrouted destinations.
+    """
+    if target_channel not in allowlist:
+        raise AdapterPermanentError("Discord destination must be an allowed channel")
+
+
 def validate_native_payload(payload: dict[str, object]) -> NativeOperation | None:
     """Read the one native operation from a rendered payload, or ``None``.
 
@@ -537,10 +547,7 @@ class DiscordAdapter(AdapterContract):
         }
 
     async def deliver(self, result: RenderingResult) -> AdapterHandoffResult:
-        if result.target_channel not in self._config.channel_allowlist:
-            raise AdapterPermanentError(
-                "Discord destination must be an allowed channel"
-            )
+        validate_destination(result.target_channel, self._config.channel_allowlist)
         channel = parse_channel(result.target_channel)
         operation = validate_native_payload(result.payload)
         text = result.payload.get("text")

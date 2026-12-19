@@ -448,6 +448,30 @@ async def test_raw_ref_mutations_keep_readable_prose(renderer, kind):
     assert result.fallback_applied == f"relation_{kind}"
 
 
+@pytest.mark.parametrize(
+    "kind",
+    ["edit", "delete"],
+)
+async def test_bound_mutation_fact_keeps_readable_prose(renderer, kind):
+    # Q13: ``bound`` is referential authority, not mutation authority, and
+    # core's resolver accepts either bound status — so the renderer checks
+    # bound_owned itself and a hand-built bound fact degrades to prose.
+    event = mutation(
+        kind,
+        text=None,
+        fact=RelationTargetFact(
+            status="bound",
+            adapter=TARGET,
+            native_channel_id=CHANNEL,
+            native_message_id="111",
+        ),
+    )
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert set(result.payload) == {"text"}
+    assert f"[{kind} of: Earlier topic]" in result.payload["text"]
+    assert result.fallback_applied == f"relation_{kind}"
+
+
 async def test_out_of_scope_mutation_fact_keeps_readable_prose(renderer):
     event = mutation(
         "edit",
