@@ -846,8 +846,9 @@ async def test_edit_gate_waiter_rejudges_availability_after_stop(gateway):
 
     Core's shutdown drain abandons in-flight deliveries at its deadline
     instead of joining them, so an edit waiting for its target gate can
-    resume after stop() cleared the session. It must refuse as transient
-    unavailability, not submit through nothing.
+    resume after stop() cleared the session. It must refuse without
+    submitting through nothing — and because an edit is never resubmitted
+    automatically, that refusal is terminal at this adapter.
     """
     from medre.core.contracts import AdapterSendError
 
@@ -886,8 +887,9 @@ async def test_edit_gate_waiter_rejudges_availability_after_stop(gateway):
         await adapter.stop(1)
         release.set()
         await asyncio.wait_for(holding, 1)
-        with pytest.raises(AdapterSendError, match="unavailable"):
+        with pytest.raises(AdapterSendError, match="unavailable") as error:
             await waiting
+        assert error.value.transient is False
         # The abandoned holder still finished its already-running call; the
         # waiter never reached the REST call again.
         assert bot.rest.edit_message.await_count == 1
@@ -2485,6 +2487,59 @@ async def test_reaction_readd_is_suppressed_as_the_same_fact(gateway):
         assert ctx.admit_inbound.await_args.args[0].event_id == custom_first
     finally:
         await adapter.stop()
+
+
+async def test_edit_failures_are_never_retried(gateway):
+    """Every edit outcome is terminal: core never reschedules an edit.
+
+    A retried older edit could overwrite a newer edit already applied to
+    the target, so both the pre-wire rate-limit refusal and post-stop
+    unavailability surface as permanent failures at this adapter.
+    """
+    import hikari
+    from hikari.internal import routes as hikari_routes
+    from medre.core.contracts import AdapterSendError
+
+    bot, _ = gateway
+    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
+    await adapter.start(context())
+    result = RenderingResult(
+        "source",
+        "discord_bridge",
+        "11",
+        {"text": "Replacement body", "edit": "18446744073709551615"},
+    )
+    try:
+        route = hikari_routes.Route(
+            "PATCH", "/channels/{channel}/messages/{message_id}"
+        )
+        refused = hikari.RateLimitTooLongError(
+            route=hikari_routes.CompiledRoute("0", route, "/channels/11/messages/51"),
+            is_global=False,
+            retry_after=30.0,
+            max_retry_after=0.0,
+            reset_at=0.0,
+            limit=1,
+            period=1.0,
+        )
+        bot.rest.edit_message.side_effect = refused
+        with pytest.raises(
+            AdapterSendError, match="not retried automatically"
+        ) as error:
+            await adapter.deliver(result)
+        assert error.value.transient is False
+        assert error.value.retry_after_seconds == 30
+        assert bot.rest.edit_message.await_count == 1
+        bot.rest.edit_message.side_effect = None
+        await adapter.stop()
+        # After stop the edit's unavailability is terminal too: the edit
+        # was not submitted and will not be rescheduled.
+        with pytest.raises(AdapterSendError, match="unavailable") as error:
+            await adapter.deliver(result)
+        assert error.value.transient is False
+    finally:
+        if adapter._accepting:
+            await adapter.stop()
 
 
 async def test_rate_limit_refusal_before_submission_stays_reclaimable(gateway):

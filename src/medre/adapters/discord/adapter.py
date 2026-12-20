@@ -830,7 +830,14 @@ class DiscordAdapter(AdapterContract):
         else:
             text = None
         if self._session is None or not self._accepting:
-            raise AdapterSendError("Discord session is unavailable")
+            # An edit is never resubmitted automatically: a retried older
+            # edit could overwrite a newer edit already applied to the
+            # target, so the edit's unavailability is terminal at this
+            # adapter while every referential operation stays retryable.
+            raise AdapterSendError(
+                "Discord session is unavailable",
+                transient=operation is None or operation.kind != "edit",
+            )
         from .session import DeleteNotSubmitted, DeleteRefused
 
         provenance = result.attempt_provenance
@@ -854,8 +861,10 @@ class DiscordAdapter(AdapterContract):
             elif operation.kind == "edit":
                 # An edit replaces the target in place and mints no new
                 # native message identity of its own. Same-target edits
-                # serialize across the whole REST call, so an older retry
-                # can never apply after a newer edit.
+                # serialize across the whole REST call, and every edit
+                # failure is permanent at this adapter — core never
+                # reschedules one, so no older body can apply after a
+                # newer edit landed.
                 async with self._edit_target_gate(channel, operation.target):
                     # The gate is held across the whole REST call, so only a
                     # cancellation after acquiring it can interrupt a
@@ -871,7 +880,11 @@ class DiscordAdapter(AdapterContract):
                     # exactly the availability this call observed.
                     session = self._session
                     if session is None or not self._accepting:
-                        raise AdapterSendError("Discord session is unavailable")
+                        raise AdapterSendError(
+                            "Discord session is unavailable; the edit was"
+                            " not submitted",
+                            transient=False,
+                        )
                     submitted = True
                     await session.edit_message(channel, operation.target, text or "")
                 native_id = None

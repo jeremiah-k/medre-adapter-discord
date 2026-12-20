@@ -389,15 +389,22 @@ class DiscordSession:
             ) from None
 
     async def edit_message(self, channel: int, message_id: str, text: str) -> None:
-        """Replace a message body; edits carry no nonce, so retry is idempotent.
+        """Replace a message body; the outcome is never retried automatically.
 
         The edit keeps the target's native identity, so nothing is returned
-        for core to persist as an outbound ref. A definite refusal on the
-        first attempt is terminal; the same refusal after a retryable first
-        attempt leaves the earlier submission's outcome unknown instead.
+        for core to persist as an outbound ref. Every failure this method
+        raises is permanent at this adapter — a retried older edit could
+        overwrite a newer edit already applied to the target, so core never
+        reschedules one. The one internal retry runs inside the caller's
+        same-target gate; a definite refusal on the first attempt is
+        terminal, and the same refusal after that internal retry leaves the
+        earlier submission's outcome unknown.
         """
         if not self._ready or not self.connected:
-            raise AdapterSendError("Discord Gateway is disconnected")
+            raise AdapterSendError(
+                "Discord Gateway is disconnected; the edit was not submitted",
+                transient=False,
+            )
         try:
             async with asyncio.timeout(SEND_TIMEOUT):
                 for retry in (False, True):
@@ -411,8 +418,14 @@ class DiscordSession:
                                 transient=False,
                                 retry_after_seconds=exc.retry_after,
                             ) from None
+                        # The refusal surfaced before any request left, so
+                        # nothing was applied — and the edit still ends here:
+                        # an automatic retry could apply this older body over
+                        # a newer edit that landed in between.
                         raise AdapterSendError(
-                            "Discord requested a retry delay",
+                            "Discord refused the edit behind a rate limit before"
+                            " submission; edits are not retried automatically",
+                            transient=False,
                             retry_after_seconds=exc.retry_after,
                         ) from None
                     except hikari.NotFoundError as exc:
