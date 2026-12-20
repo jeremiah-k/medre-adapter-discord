@@ -7,9 +7,10 @@ from medre.core.contracts import AdapterCapabilities
 VERSION = version("medre-adapter-discord")
 CAPABILITIES = AdapterCapabilities(
     replies="native",
-    reactions="unsupported",
-    edits="unsupported",
-    deletes="unsupported",
+    reactions="native",
+    edits="native",
+    deletes="native",
     direct_messages=False,
     max_text_chars=2_000,
+    typing=True,
 )

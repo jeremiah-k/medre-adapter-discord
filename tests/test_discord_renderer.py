@@ -171,6 +171,704 @@ async def test_unresolved_reply_keeps_readable_inline_text(renderer, event):
     assert result.fallback_applied == "relation_reply"
 
 
+def reaction(
+    *,
+    key: str = "\U0001f44d",
+    ref: NativeRef | None = None,
+    fact: RelationTargetFact | None = None,
+    fallback_text: str | None = "Earlier topic",
+    total: int = 1,
+) -> CanonicalEvent:
+    relation = EventRelation(
+        relation_type="reaction",
+        target_event_id="canonical-target",
+        target_native_ref=ref,
+        key=key,
+        fallback_text=fallback_text,
+        target_fact=fact,
+    )
+    return replace_event(
+        message(),
+        event_kind=EventKind.MESSAGE_REACTED,
+        payload={"key": key},
+        relations=(relation, *(((relation,) * (total - 1)) if total > 1 else ())),
+    )
+
+
+async def test_bound_reaction_renders_the_native_payload(renderer):
+    event = reaction(ref=NativeRef(TARGET, CHANNEL, "111"))
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert result.payload == {
+        "reaction": "\U0001f44d",
+        "reaction_target": "111",
+    }
+    assert result.fallback_applied is None
+    assert result.metadata["discord_operation"] == "add_reaction"
+
+
+async def test_bound_fact_renders_the_native_reaction_payload(renderer):
+    fact = RelationTargetFact(
+        status="bound_owned",
+        adapter=TARGET,
+        native_channel_id=CHANNEL,
+        native_message_id="222",
+    )
+    result = await render(renderer, reaction(fact=fact), target_channel=CHANNEL)
+    assert result.payload == {"reaction": "\U0001f44d", "reaction_target": "222"}
+
+
+async def test_only_reacted_events_render_a_native_reaction(renderer):
+    # An authored message that merely carries a reaction relation keeps its
+    # body: a native reaction artifact cannot carry the text too.
+    event = replace_event(
+        reaction(ref=NativeRef(TARGET, CHANNEL, "111")),
+        event_kind="message.created",
+        payload={"text": "Hello from Matrix"},
+    )
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert set(result.payload) == {"text"}
+    assert "Hello from Matrix" in result.payload["text"]
+    assert "reaction" not in result.payload
+    assert result.fallback_applied == "relation_reaction"
+
+
+async def test_custom_emoji_key_reaches_the_payload_verbatim(renderer):
+    event = reaction(key="<:shake:999>", ref=NativeRef(TARGET, CHANNEL, "111"))
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert result.payload["reaction"] == "<:shake:999>"
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "<:wave:18446744073709551616>",  # 2**64: past the snowflake range
+        "<:wave:0123>",  # not a positive decimal identity
+    ],
+)
+async def test_out_of_range_custom_emoji_id_keeps_readable_prose(renderer, key):
+    # A mention whose captured id is not a positive snowflake is not a
+    # Discord emoji: the reaction keeps its readable prose instead of
+    # selecting a native delivery the API would refuse.
+    event = reaction(key=key, ref=NativeRef(TARGET, CHANNEL, "111"))
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert "reaction" not in result.payload
+    assert result.fallback_applied == "relation_reaction"
+
+
+async def test_largest_in_range_custom_emoji_id_renders_natively(renderer):
+    # 2**64 - 1 is a valid snowflake and stays on the native path.
+    event = reaction(
+        key="<:wave:18446744073709551615>", ref=NativeRef(TARGET, CHANNEL, "111")
+    )
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert result.payload["reaction"] == "<:wave:18446744073709551615>"
+
+
+async def test_fully_qualified_arrow_key_renders_the_native_reaction(renderer):
+    # The math-category arrow is an emoji only in its fully-qualified VS16
+    # form; the destination-resolved reaction renders natively instead of
+    # degrading to prose.
+    event = reaction(key="\u2194\ufe0f", ref=NativeRef(TARGET, CHANNEL, "111"))
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert result.payload["reaction"] == "\u2194\ufe0f"
+
+
+async def test_unrenderable_reaction_key_keeps_readable_prose(renderer):
+    event = reaction(key="+1", ref=NativeRef(TARGET, CHANNEL, "111"))
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert result.payload["text"].startswith("[MA] River: reacted +1 to")
+    assert result.fallback_applied == "relation_reaction"
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "👍👍",  # two symbols standing side by side are two emoji
+        "👍🏻👍",  # a modifier ends its sequence; the next base is a second
+        "👍\u200d",  # a ZWJ with no joined base is an incomplete sequence
+        "\U0001f1fa",  # one regional indicator is an incomplete flag pair
+        "\U0001f1fa\U0001f1f8\U0001f1f4\U0001f1f7",  # two flags are two emoji
+        "\U0001f1fa\U0001f1f8\U0001f44d",  # a flag and a symbol are two emoji
+        "\U0001f600\u20e3",  # a keycap mark completes only a keycap base
+        "1\u20e3",  # the keycap sequence needs its variation selector too
+        "\U0001f3f4\U000e0067\U000e0062",  # a tag run without its cancel tag
+        "\U0001f44d\U000e0067\U000e007f",  # tag characters follow only the flag base
+        "\U0001f3f4\U000e0067x\U000e007f",  # a non-tag byte inside the tag run
+        (
+            "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f"
+            "\U0001f44d"
+        ),  # a completed tag sequence and a symbol are two emoji
+    ],
+)
+async def test_multi_emoji_keys_keep_readable_prose(renderer, key):
+    # A reaction send carries exactly one emoji; a key holding several
+    # sequences is not one reaction, so the prose form carries it.
+    from medre.adapters.discord.adapter import is_discord_emoji_token
+
+    assert is_discord_emoji_token(key) is False
+    event = reaction(key=key, ref=NativeRef(TARGET, CHANNEL, "111"))
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert "reaction" not in result.payload
+    assert result.fallback_applied == "relation_reaction"
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "👍",  # single unqualified symbol
+        "1️⃣",  # completed keycap sequence
+        "\u2194\ufe0f",  # fully-qualified arrow
+        "👍\ufe0f",  # VS16-completed symbol
+        "👍\U0001f3fb",  # skin-tone modifier completes the same sequence
+        "👨\u200d👩\u200d👧",  # one ZWJ-joined family emoji
+        "\U0001f1fa\U0001f1f8",  # one regional-indicator pair forms a flag
+        "\U0001f3f4\U000e007f",  # the cancel-tag black flag completes a tag sequence
+        "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f",
+        # ...the England flag: one RGI tag sequence is one emoji
+        "\U0001f3f4\U000e0067\U000e0062\U000e0073\U000e0063\U000e0074\U000e007f",
+        # ...the Scotland flag
+        "\U0001f3f4\U000e0067\U000e0062\U000e0073\U000e0077\U000e0079\U000e007f",
+        # ...the Wales flag
+    ],
+)
+async def test_single_sequence_keys_render_natively(renderer, key):
+    from medre.adapters.discord.adapter import is_discord_emoji_token
+
+    assert is_discord_emoji_token(key) is True
+    event = reaction(key=key, ref=NativeRef(TARGET, CHANNEL, "111"))
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert result.payload["reaction"] == key
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        reaction(),  # no native target resolved
+        reaction(ref=NativeRef(TARGET, "999", "111")),  # different channel
+        reaction(ref=NativeRef("tg-bridge", CHANNEL, "111")),  # different adapter
+        # more than one reaction relation, each with a resolvable target
+        reaction(total=2, ref=NativeRef(TARGET, CHANNEL, "111")),
+    ],
+)
+async def test_unresolved_reaction_keeps_readable_prose(renderer, event):
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert set(result.payload) == {"text"}
+    assert "reacted \U0001f44d to" in result.payload["text"]
+    assert result.fallback_applied == "relation_reaction"
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["edit", "delete"],
+)
+async def test_non_snowflake_mutation_target_keeps_readable_prose(renderer, kind):
+    # The destination resolver returns a stored reference verbatim, so a
+    # bound target outside the snowflake shape cannot select the native
+    # mutation: the relation keeps readable prose instead of a payload the
+    # delivery gate would permanently refuse.
+    event = mutation(
+        kind,
+        fact=RelationTargetFact(
+            status="bound_owned",
+            adapter=TARGET,
+            native_channel_id=CHANNEL,
+            native_message_id="not-a-snowflake",
+        ),
+    )
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert set(result.payload) == {"text"}
+    assert result.fallback_applied == f"relation_{kind}"
+
+
+async def test_non_snowflake_reaction_target_keeps_readable_prose(renderer):
+    # The same deliverability demand applies to the reaction target: a raw
+    # reference resolving to a non-snowflake id keeps the prose form.
+    event = reaction(ref=NativeRef(TARGET, CHANNEL, "not-a-snowflake"))
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert set(result.payload) == {"text"}
+    assert "reacted \U0001f44d to" in result.payload["text"]
+    assert result.fallback_applied == "relation_reaction"
+
+
+async def test_fallback_strategy_never_emits_the_native_reaction(renderer):
+    event = reaction(ref=NativeRef(TARGET, CHANNEL, "111"))
+    result = await render(
+        renderer, event, target_channel=CHANNEL, delivery_strategy="fallback_text"
+    )
+    assert set(result.payload) == {"text"}
+    assert result.fallback_applied == "strategy_fallback_text"
+    assert result.metadata["strategy_relation_type"] == "reaction"
+
+
+async def test_reaction_requires_one_relation_in_total(renderer):
+    thread_relation = EventRelation(
+        relation_type="thread",
+        target_event_id="earlier",
+        target_native_ref=None,
+        key=None,
+        fallback_text="Earlier topic",
+    )
+    event = replace_event(
+        reaction(ref=NativeRef(TARGET, CHANNEL, "111")),
+        relations=(
+            *reaction(ref=NativeRef(TARGET, CHANNEL, "111")).relations,
+            thread_relation,
+        ),
+    )
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert "reaction" not in result.payload
+    assert "[thread on: Earlier topic]" in result.payload["text"]
+    assert "reacted \U0001f44d to" in result.payload["text"]
+
+
+async def test_reaction_prose_shares_the_char_budget(renderer):
+    long_key = "\U0001f44d" * 2_000
+    event = reaction(
+        key=long_key, ref=NativeRef(TARGET, CHANNEL, "111"), fallback_text=None
+    )
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert len(result.payload["text"]) == DISCORD_TEXT_CHARS
+    assert result.metadata["truncated"] is True
+
+
+def mutation(
+    kind: str,
+    *,
+    text: str | None = "Hello from Matrix",
+    ref: NativeRef | None = None,
+    fact: RelationTargetFact | None = None,
+    fallback_text: str | None = "Earlier topic",
+) -> CanonicalEvent:
+    relation = EventRelation(
+        relation_type=kind,
+        target_event_id="canonical-target",
+        target_native_ref=ref,
+        key=None,
+        fallback_text=fallback_text,
+        target_fact=fact,
+    )
+    payload: dict[str, object] = {}
+    if text is not None:
+        payload["text"] = text
+    return replace_event(
+        message(),
+        event_kind=(
+            EventKind.MESSAGE_EDITED if kind == "edit" else EventKind.MESSAGE_DELETED
+        ),
+        payload=payload,
+        relations=(relation,),
+    )
+
+
+async def test_bound_owned_edit_renders_the_native_payload(renderer):
+    event = mutation(
+        "edit",
+        fact=RelationTargetFact(
+            status="bound_owned",
+            adapter=TARGET,
+            native_channel_id=CHANNEL,
+            native_message_id="111",
+        ),
+    )
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert result.payload["text"] == "[MA] River: Hello from Matrix"
+    assert result.payload["edit"] == "111"
+    assert "[edited]" not in result.payload["text"]
+    assert "[edit of" not in result.payload["text"]
+    assert result.fallback_applied is None
+    assert result.metadata["discord_operation"] == "edit_message"
+
+
+async def test_bound_owned_fact_renders_the_native_edit(renderer):
+    fact = RelationTargetFact(
+        status="bound_owned",
+        adapter=TARGET,
+        native_channel_id=CHANNEL,
+        native_message_id="222",
+    )
+    result = await render(renderer, mutation("edit", fact=fact), target_channel=CHANNEL)
+    assert result.payload["edit"] == "222"
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["edit", "delete"],
+)
+async def test_only_mutation_events_render_a_native_mutation(renderer, kind):
+    # An event of another kind that carries a bound mutation relation keeps
+    # the readable prose; a native artifact cannot be driven by a relation
+    # alone. The mutation carries a bound_owned fact so the kind guard, not
+    # the fact gate, is the sole refusal reason under test.
+    event = replace_event(
+        mutation(
+            kind,
+            text=None,
+            fact=RelationTargetFact(
+                status="bound_owned",
+                adapter=TARGET,
+                native_channel_id=CHANNEL,
+                native_message_id="111",
+            ),
+        ),
+        event_kind="message.created",
+    )
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert set(result.payload) == {"text"}
+    assert f"[{kind} of: Earlier topic]" in result.payload["text"]
+    assert result.fallback_applied == f"relation_{kind}"
+
+
+async def test_an_edit_suppresses_the_native_reply_and_keeps_its_context(renderer):
+    # One mutation is the payload's native operation; the reply keeps its
+    # readable context in the edited body instead of a second operation the
+    # delivery gate refuses. The event is the same edit-with-reply pair the
+    # budget tests exercise, so a setup change moves every test together.
+    event = edit_with_reply()
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert set(result.payload) == {"text", "edit"}
+    assert "[replying to: Earlier topic]" in result.payload["text"]
+    assert result.payload["edit"] == "111"
+    assert result.fallback_applied == "relation_reply"
+
+
+def edit_with_reply() -> CanonicalEvent:
+    edit_fact = RelationTargetFact(
+        status="bound_owned",
+        adapter=TARGET,
+        native_channel_id=CHANNEL,
+        native_message_id="111",
+    )
+    return replace_event(
+        mutation("edit", fact=edit_fact),
+        relations=(
+            reply(ref=NativeRef(TARGET, CHANNEL, "222")).relations[0],
+            mutation("edit", fact=edit_fact).relations[0],
+        ),
+    )
+
+
+async def test_edit_budget_reserves_the_replacement_body(renderer):
+    # Prefix plus reply prose leave no room for the body at this budget, so
+    # the prose drops and the body keeps the budget; the payload is never a
+    # body-less edit.
+    result = await render(
+        renderer, edit_with_reply(), target_channel=CHANNEL, max_text_chars=24
+    )
+    assert result.payload["edit"] == "111"
+    assert "[replying to" not in result.payload["text"]
+    assert result.payload["text"] == "[MA] River: Hello from M"
+    assert result.metadata["truncated"] is True
+    assert result.fallback_applied == "relation_reply"
+
+
+async def test_edit_budget_that_fits_prefix_and_body_drops_only_the_prose(renderer):
+    # The body reserves the budget first: a budget that holds prefix and
+    # body but not the reply prose delivers the intact body with the edit
+    # attached.
+    result = await render(
+        renderer, edit_with_reply(), target_channel=CHANNEL, max_text_chars=29
+    )
+    assert result.payload == {
+        "text": "[MA] River: Hello from Matrix",
+        "edit": "111",
+    }
+    assert result.metadata["truncated"] is False
+
+
+async def test_edit_byte_budget_that_fits_prefix_and_body_drops_only_the_prose(
+    renderer,
+):
+    # The byte budget decides the prose drop like the character budget: a
+    # budget that holds prefix and body in bytes but not the reply prose
+    # delivers the intact body instead of raising on the prose's bytes.
+    result = await render(
+        renderer, edit_with_reply(), target_channel=CHANNEL, max_text_bytes=29
+    )
+    assert result.payload == {
+        "text": "[MA] River: Hello from Matrix",
+        "edit": "111",
+    }
+    assert result.metadata["truncated"] is False
+
+
+def edit_with_thread() -> CanonicalEvent:
+    edit_fact = RelationTargetFact(
+        status="bound_owned",
+        adapter=TARGET,
+        native_channel_id=CHANNEL,
+        native_message_id="111",
+    )
+    thread = EventRelation(
+        relation_type="thread",
+        target_event_id="canonical-target",
+        target_native_ref=None,
+        key=None,
+        fallback_text="Earlier topic",
+        target_fact=None,
+    )
+    return replace_event(
+        mutation("edit", fact=edit_fact),
+        relations=(thread, mutation("edit", fact=edit_fact).relations[0]),
+    )
+
+
+async def test_edit_budget_reserves_the_body_from_thread_prose(renderer):
+    # A thread relation beside a native edit is relation prose too: it
+    # drops when the budget cannot hold it beside the body, and the
+    # replacement is never a fragment of the thread prose.
+    result = await render(
+        renderer, edit_with_thread(), target_channel=CHANNEL, max_text_chars=29
+    )
+    assert result.payload == {
+        "text": "[MA] River: Hello from Matrix",
+        "edit": "111",
+    }
+    assert "[thread on" not in result.payload["text"]
+    assert result.metadata["truncated"] is False
+
+
+async def test_thread_prose_survives_when_both_budgets_fit(renderer):
+    # A thread relation that fits beside the body under both budgets keeps
+    # its readable context in the replacement body.
+    result = await render(renderer, edit_with_thread(), target_channel=CHANNEL)
+    assert result.payload["text"] == (
+        "[MA] River: [thread on: Earlier topic] Hello from Matrix"
+    )
+    assert result.payload["edit"] == "111"
+
+
+async def test_edit_budget_leaving_no_room_for_the_body_is_refused(renderer):
+    # A budget that cannot hold the body alone must refuse, not ship a
+    # prose fragment as the replacement body.
+    with pytest.raises(ValueError, match="no room for the message body"):
+        await render(
+            renderer, edit_with_reply(), target_channel=CHANNEL, max_text_chars=12
+        )
+
+
+async def test_edit_budget_leaving_only_whitespace_body_is_refused(renderer):
+    # A budget that truncates the body to a single blank would pass the
+    # length check and still blank the target's body out, because the
+    # attribution prefix keeps the payload nonblank: with the 12-character
+    # prefix, a body of " Hello" and a 13-character limit, exactly one body
+    # space survives truncation. The surviving body fragment itself must
+    # hold a non-whitespace character, and a body whose first character
+    # survives still renders.
+    edit_fact = RelationTargetFact(
+        status="bound_owned",
+        adapter=TARGET,
+        native_channel_id=CHANNEL,
+        native_message_id="111",
+    )
+    event = mutation("edit", text=" Hello", fact=edit_fact)
+    with pytest.raises(ValueError, match="no room for the message body"):
+        await render(renderer, event, target_channel=CHANNEL, max_text_chars=13)
+    result = await render(
+        renderer, edit_with_reply(), target_channel=CHANNEL, max_text_chars=14
+    )
+    assert result.payload["text"] == "[MA] River: He"
+    assert result.payload["edit"] == "111"
+
+
+async def test_bodyless_edit_carrying_only_reply_prose_is_refused(renderer):
+    # An edited event with no replacement body renders its reply context as
+    # prose only; sending it would replace the target's body with that
+    # prose, so the renderer refuses.
+    edit_fact = RelationTargetFact(
+        status="bound_owned",
+        adapter=TARGET,
+        native_channel_id=CHANNEL,
+        native_message_id="111",
+    )
+    event = replace_event(
+        mutation("edit", text=None, fact=edit_fact),
+        relations=(
+            reply(ref=NativeRef(TARGET, CHANNEL, "222")).relations[0],
+            mutation("edit", text=None, fact=edit_fact).relations[0],
+        ),
+    )
+    with pytest.raises(ValueError, match="no room for the message body"):
+        await render(renderer, event, target_channel=CHANNEL)
+
+
+async def test_bodyless_native_edit_without_prose_is_refused(renderer):
+    # A bound_owned edit whose event carries no replacement body and no
+    # other relation composes an empty text; the delivery gate would
+    # permanently refuse that payload, so the renderer refuses here and
+    # the event keeps its prose degradation instead.
+    edit_fact = RelationTargetFact(
+        status="bound_owned",
+        adapter=TARGET,
+        native_channel_id=CHANNEL,
+        native_message_id="111",
+    )
+    event = mutation("edit", text=None, fact=edit_fact)
+    with pytest.raises(ValueError, match="no room for the message body"):
+        await render(renderer, event, target_channel=CHANNEL)
+
+
+async def test_bound_owned_delete_renders_the_native_payload(renderer):
+    event = mutation(
+        "delete",
+        text=None,
+        fact=RelationTargetFact(
+            status="bound_owned",
+            adapter=TARGET,
+            native_channel_id=CHANNEL,
+            native_message_id="111",
+        ),
+    )
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert result.payload == {"delete": "111"}
+    assert result.fallback_applied is None
+    assert result.metadata["discord_operation"] == "delete_message"
+    assert not any(key.startswith("relay_prefix_") for key in result.metadata)
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["edit", "delete"],
+)
+async def test_unbound_mutations_keep_readable_prose(renderer, kind):
+    # The edit case carries a replacement body, so the missing binding —
+    # not a missing body — is the reason the payload keeps prose.
+    result = await render(
+        renderer,
+        mutation(kind, text=None if kind == "delete" else "Hello from Matrix"),
+        target_channel=CHANNEL,
+    )
+    assert set(result.payload) == {"text"}
+    assert f"[{kind} of: Earlier topic]" in result.payload["text"]
+    assert result.fallback_applied == f"relation_{kind}"
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["edit", "delete"],
+)
+async def test_raw_ref_mutations_keep_readable_prose(renderer, kind):
+    # Q13: a bare exact-scope ref without a bound_owned fact never renders
+    # a native mutation — the renderer refuses it itself instead of leaning
+    # on core's Phase 2.75 gate alone.
+    # The edit case carries a replacement body, so the bare reference —
+    # not a missing body — is the reason the payload keeps prose.
+    event = mutation(
+        kind,
+        text=None if kind == "delete" else "Hello from Matrix",
+        ref=NativeRef(TARGET, CHANNEL, "111"),
+    )
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert set(result.payload) == {"text"}
+    assert f"[{kind} of: Earlier topic]" in result.payload["text"]
+    assert result.fallback_applied == f"relation_{kind}"
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["edit", "delete"],
+)
+async def test_bound_mutation_fact_keeps_readable_prose(renderer, kind):
+    # Q13: ``bound`` is referential authority, not mutation authority, and
+    # core's resolver accepts either bound status — so the renderer checks
+    # bound_owned itself and a hand-built bound fact degrades to prose.
+    # The edit case carries a replacement body, so the merely bound fact —
+    # not a missing body — is the reason the payload keeps prose.
+    event = mutation(
+        kind,
+        text=None if kind == "delete" else "Hello from Matrix",
+        fact=RelationTargetFact(
+            status="bound",
+            adapter=TARGET,
+            native_channel_id=CHANNEL,
+            native_message_id="111",
+        ),
+    )
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert set(result.payload) == {"text"}
+    assert f"[{kind} of: Earlier topic]" in result.payload["text"]
+    assert result.fallback_applied == f"relation_{kind}"
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["edit", "delete"],
+)
+async def test_wrong_destination_mutation_fact_keeps_readable_prose(renderer, kind):
+    # A bound_owned fact bound to another destination proves ownership of a
+    # different channel, never this one: the destination-scoped resolver
+    # refuses it and the mutation degrades to readable prose instead of
+    # mutating a message this destination cannot address.
+    # The edit case carries a replacement body, so the wrong destination —
+    # not a missing body — is the reason the payload keeps prose.
+    event = mutation(
+        kind,
+        text=None if kind == "delete" else "Hello from Matrix",
+        fact=RelationTargetFact(
+            status="bound_owned",
+            adapter=TARGET,
+            native_channel_id="999",
+            native_message_id="111",
+        ),
+    )
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert set(result.payload) == {"text"}
+    assert f"[{kind} of: Earlier topic]" in result.payload["text"]
+    assert result.fallback_applied == f"relation_{kind}"
+    assert "edit" not in result.payload
+    assert "delete" not in result.payload
+
+
+async def test_out_of_scope_mutation_fact_keeps_readable_prose(renderer):
+    event = mutation(
+        "edit",
+        fact=RelationTargetFact(
+            status="out_of_scope",
+            adapter=TARGET,
+            native_channel_id=CHANNEL,
+            native_message_id="111",
+        ),
+    )
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert "edit" not in result.payload
+    assert result.fallback_applied == "relation_edit"
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["edit", "delete"],
+)
+async def test_fallback_strategy_never_emits_the_native_mutation(renderer, kind):
+    # A bound_owned fact keeps the fact gate satisfied so the fallback
+    # strategy guard, not the fact gate, is the sole refusal reason under
+    # test.
+    event = mutation(
+        kind,
+        text=None if kind == "delete" else "Hello from Matrix",
+        fact=RelationTargetFact(
+            status="bound_owned",
+            adapter=TARGET,
+            native_channel_id=CHANNEL,
+            native_message_id="111",
+        ),
+    )
+    # The edit case carries a replacement body, so the fallback strategy —
+    # not a missing body — is the reason the payload keeps prose.
+    result = await render(
+        renderer, event, target_channel=CHANNEL, delivery_strategy="fallback_text"
+    )
+    assert set(result.payload) == {"text"}
+    assert result.fallback_applied == "strategy_fallback_text"
+    assert result.metadata["strategy_relation_type"] == kind
+
+
+async def test_kind_marker_survives_without_a_mutation_relation(renderer):
+    event = replace_event(
+        message(), event_kind=EventKind.MESSAGE_EDITED, payload={"text": "New body"}
+    )
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert result.payload["text"] == "[MA] River: [edited] New body"
+
+
 async def test_fallback_strategy_never_emits_the_native_payload(renderer):
     event = reply(ref=NativeRef(TARGET, CHANNEL, "111"))
     result = await render(

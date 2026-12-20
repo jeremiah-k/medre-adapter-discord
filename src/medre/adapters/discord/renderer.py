@@ -39,6 +39,30 @@ budget-checked body remains the readable content — and the relation is
 represented so no inline reply prose is duplicated. An unresolved or
 wrong-scope target keeps the readable inline quote and reports
 ``fallback_applied="relation_reply"``.
+
+**Native reactions.** A ``message.reacted`` event whose single relation
+carries an explicit emoji key and a destination-scoped target renders
+``reaction`` (the key, verbatim) plus ``reaction_target`` and no body
+text: Discord attaches one emoji to the target message. Keys Discord
+cannot express (bare ASCII reaction codes such as ``+1`` or non-emoji
+script text), events of any other kind, unresolved or wrong-scope
+targets, extra relations, and the ``fallback_text`` strategy all keep
+the readable ``reacted <key> to <target>`` prose under
+``fallback_applied="relation_reaction"``.
+
+**Native mutations.** A ``message.edited`` event whose single ``edit``
+relation is bound to a destination-scoped target renders the
+budget-checked replacement body plus ``edit`` (the destination
+snowflake); a ``message.deleted`` event whose bound ``delete`` relation
+is the event's only relation renders ``delete`` alone, with no body.
+Both are represented on the wire without inline
+``[edited]``/``[delete of: …]`` prose. Mutations never act on unproven
+targets: events of any other kind, unbound or out-of-scope facts, extra
+relations on deletes, and the ``fallback_text`` strategy keep the
+readable prose form, and core's delivery gate suppresses unbound
+mutations before rendering. When a mutation is the payload's native
+operation, a reply relation keeps its readable context in the body
+instead of emitting a second operation the delivery gate would refuse.
 """
 
 from __future__ import annotations
@@ -46,14 +70,17 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Mapping, cast
 
 from medre.adapters.metadata import project_source_fields
-from medre.core.events import CanonicalEvent
+from medre.core.events import CanonicalEvent, EventKind, EventRelation
 from medre.core.rendering.attribution import (
     TRUNCATABLE_RELAY_LABELS,
     format_checked_relay_prefix,
     format_default_relay_prefix,
     resolve_relay_attribution,
 )
-from medre.core.rendering.relations import destination_native_message_id
+from medre.core.rendering.relations import (
+    destination_native_message_id,
+    reaction_key,
+)
 from medre.core.rendering.renderer import (
     FallbackApplied,
     RenderingContext,
@@ -68,6 +95,8 @@ from medre.core.rendering.text_helpers import (
     truncate_text_bytes,
 )
 
+from .adapter import is_discord_emoji_token, snowflake_target
+
 if TYPE_CHECKING:
     from .config import DiscordConfig
 
@@ -77,6 +106,18 @@ _TEXT_RENDERER = TextRenderer()
 # capability declaration (``CAPABILITIES.max_text_chars``) and delivery
 # gate enforce the same bound.
 TEXT_CHARS_LIMIT = 2_000
+
+
+def _mutation_fact_bound_owned(relation: EventRelation) -> bool:
+    """Whether the relation carries a ``bound_owned`` destination fact.
+
+    ``bound`` is referential authority, not mutation authority, and core's
+    resolver accepts either bound status, so the renderer checks the fact
+    status itself instead of leaning on core's Phase 2.75 gate alone: a
+    native edit or delete must be proven owned, never merely referenced.
+    """
+    fact = relation.target_fact
+    return fact is not None and fact.status == "bound_owned"
 
 
 class DiscordRenderer:
@@ -131,9 +172,53 @@ class DiscordRenderer:
 
         is_fallback = ctx.delivery_strategy == "fallback_text"
 
+        # A bound edit replaces the target message's body natively; a bound
+        # delete removes it. Mutations render natively only when the event
+        # kind matches the relation and a bound_owned fact proves the
+        # destination target: require_fact refuses the factless bare ref,
+        # and the explicit bound_owned status check refuses a merely bound
+        # fact — referential authority, not mutation authority. Neither
+        # check leans on core's Phase 2.75 gate alone, so the prose branches
+        # below stay the honest degradation.
+        native_edit: tuple[EventRelation, str] | None = None
+        native_delete: tuple[EventRelation, str] | None = None
+        if not is_fallback and ctx.target_channel:
+            edits = [rel for rel in event.relations if rel.relation_type == "edit"]
+            deletes = [rel for rel in event.relations if rel.relation_type == "delete"]
+            if len(edits) == 1 and event.event_kind == EventKind.MESSAGE_EDITED:
+                edit_target = destination_native_message_id(
+                    edits[0], target_adapter, ctx.target_channel, require_fact=True
+                )
+                if (
+                    # The resolver scopes by adapter and channel but returns
+                    # the stored reference verbatim, so only a positive
+                    # Discord snowflake selects the native form; anything
+                    # else keeps the readable prose instead of a payload the
+                    # delivery gate would permanently refuse.
+                    edit_target is not None
+                    and snowflake_target(edit_target) is not None
+                    and _mutation_fact_bound_owned(edits[0])
+                ):
+                    native_edit = (edits[0], edit_target)
+            elif (
+                len(deletes) == 1
+                and len(event.relations) == 1
+                and event.event_kind == EventKind.MESSAGE_DELETED
+            ):
+                delete_target = destination_native_message_id(
+                    deletes[0], target_adapter, ctx.target_channel, require_fact=True
+                )
+                if (
+                    delete_target is not None
+                    and snowflake_target(delete_target) is not None
+                    and _mutation_fact_bound_owned(deletes[0])
+                ):
+                    native_delete = (deletes[0], delete_target)
         # Under direct delivery one reply relation may resolve to a
         # destination-scoped native message ID; everything else keeps the
-        # composed inline relation prose.
+        # composed inline relation prose. When a mutation is the payload's
+        # native operation, the reply keeps its readable context in the body
+        # instead of emitting a second operation the delivery gate refuses.
         replies = [rel for rel in event.relations if rel.relation_type == "reply"]
         reply_relation = replies[0] if len(replies) == 1 else None
         native_reply_id: str | None = None
@@ -141,19 +226,66 @@ class DiscordRenderer:
             native_reply_id = destination_native_message_id(
                 reply_relation, target_adapter, ctx.target_channel
             )
+        if native_edit is not None or native_delete is not None:
+            native_reply_id = None
+        # A reaction renders natively only when it is a reacted event's
+        # single relation and its target resolves in this destination: a
+        # reaction send carries no body text, so any other relation's or
+        # kind's readable context must keep the prose form.
+        native_reaction: tuple[EventRelation, str, str] | None = None
+        if (
+            not is_fallback
+            and native_reply_id is None
+            and native_edit is None
+            and ctx.target_channel
+            and event.event_kind == EventKind.MESSAGE_REACTED
+            and len(event.relations) == 1
+            and event.relations[0].relation_type == "reaction"
+        ):
+            relation = event.relations[0]
+            try:
+                key = reaction_key(relation)
+            except ValueError:
+                key = None
+            if key is not None and is_discord_emoji_token(key):
+                reaction_target = destination_native_message_id(
+                    relation, target_adapter, ctx.target_channel
+                )
+                # The same deliverability demand as the mutations: a
+                # resolved target outside the snowflake shape keeps the
+                # prose form.
+                if (
+                    reaction_target is not None
+                    and snowflake_target(reaction_target) is not None
+                ):
+                    native_reaction = (relation, reaction_target, key)
         represented = (
-            (reply_relation,)
-            if reply_relation is not None and native_reply_id is not None
-            else ()
+            *(
+                (reply_relation,)
+                if reply_relation is not None and native_reply_id is not None
+                else ()
+            ),
+            *(native_edit[:1] if native_edit is not None else ()),
+            *(native_delete[:1] if native_delete is not None else ()),
+            *(native_reaction[:1] if native_reaction is not None else ()),
         )
+        body = extract_message_body(event)
         if represented:
-            text = compose_relation_text(
-                event,
-                extract_message_body(event),
-                represented=represented,
-            )
+            text = compose_relation_text(event, body, represented=represented)
         else:
             text = extract_event_text(event)
+        # A native edit replaces the target's body, so every relation's
+        # inline context — reply prose, thread prose, reaction prose — is
+        # prose inside the replacement payload: the body reserves the
+        # budget and the prose survives only beside it.
+        relation_prose = ""
+        if native_edit is not None and any(
+            rel not in represented for rel in event.relations
+        ):
+            if body and text.endswith(body):
+                relation_prose = text[: -len(body) - 1]
+            elif not body:
+                relation_prose = text
 
         prefix_template = adapter_config.relay_prefix
         has_body = bool(text)
@@ -210,22 +342,66 @@ class DiscordRenderer:
             ctx.max_text_chars if ctx.max_text_chars is not None else TEXT_CHARS_LIMIT
         )
         max_text_chars = max(0, min(selected_max_text_chars, TEXT_CHARS_LIMIT))
+        if relation_prose and (
+            len(rendered_prefix) + len(relation_prose) + 1 + len(body) > max_text_chars
+            or (
+                ctx.max_text_bytes is not None
+                and len(text.encode("utf-8")) > ctx.max_text_bytes
+            )
+        ):
+            # The replacement body reserves both budgets: the relation prose
+            # drops from the edited body instead of the body yielding to it.
+            text = rendered_prefix + body
+            relation_prose = ""
 
         original_length = len(text)
         text, truncated_chars = truncate_text(text, max_text_chars=max_text_chars)
         text, truncated_bytes, _, _ = truncate_text_bytes(text, ctx.max_text_bytes)
         was_truncated = truncated_chars or truncated_bytes
-        if has_body and len(text) <= len(rendered_prefix):
+        # A body-less edit payload would replace the target's body with a
+        # prose fragment, so refuse while any retained prose still covers
+        # everything past the prefix — or while the surviving fragment past
+        # the prefix and retained prose is whitespace only: the length check
+        # alone would still pass a payload whose body space survived
+        # truncation and blank out the target's body.
+        prose_room = len(rendered_prefix) + (
+            (len(relation_prose) + 1) if relation_prose else 0
+        )
+        # A native edit must carry its replacement fragment even when the
+        # composed text is empty: an empty payload would only meet the
+        # delivery gate's permanent refusal there, so the render refuses
+        # first and the event keeps its prose degradation instead.
+        if (has_body or native_edit is not None) and (
+            len(text) <= prose_room or not text[prose_room:].strip()
+        ):
             raise ValueError("Discord text budget leaves no room for the message body")
 
-        content: dict[str, object] = {"text": text}
+        content: dict[str, object] = {}
+        if native_reaction is not None:
+            content["reaction"] = native_reaction[2]
+            content["reaction_target"] = native_reaction[1]
+        elif native_delete is not None:
+            content["delete"] = native_delete[1]
+        else:
+            content["text"] = text
+        if native_edit is not None:
+            content["edit"] = native_edit[1]
         if native_reply_id is not None:
             content["reply"] = native_reply_id
             content["reply_must_exist"] = False
             content["mentions_reply"] = False
 
+        if native_delete is not None:
+            discord_operation = "delete_message"
+        elif native_edit is not None:
+            discord_operation = "edit_message"
+        elif native_reaction is not None:
+            discord_operation = "add_reaction"
+        else:
+            discord_operation = "create_message"
         metadata: dict[str, object] = {
             "renderer": self.name,
+            "discord_operation": discord_operation,
             "original_length": original_length,
             "rendered_length": len(text),
             "max_text_chars": max_text_chars,
