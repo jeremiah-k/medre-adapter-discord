@@ -227,6 +227,24 @@ def is_discord_emoji_token(key: object) -> bool:
             if has_symbol and not joined:
                 return False
             has_symbol, joined = True, False
+            if (
+                char == "\U0001f3f4"
+                and "\U000e0020" <= key[index + 1 : index + 2] <= "\U000e007f"
+            ):
+                # The black flag base opens the RGI emoji tag sequences: a
+                # run of tag characters closed by the cancel tag names one
+                # subdivision flag (England, Scotland, Wales, and the
+                # cancel-tag black flag). A run without its cancel tag, or
+                # carrying any byte other than a tag character before the
+                # cancel, is not an emoji and keeps the token invalid.
+                run = key[index + 1 :]
+                end = run.find("\U000e007f")
+                if end == -1 or any(
+                    not ("\U000e0020" <= c <= "\U000e007e") for c in run[:end]
+                ):
+                    return False
+                index += 1 + end + 1
+                continue
         elif ord(char) in _EMOJI_MODIFIER_CODEPOINTS:
             # A skin-tone or hair modifier extends the current sequence.
             joined = False

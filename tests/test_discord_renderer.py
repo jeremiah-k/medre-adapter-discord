@@ -291,6 +291,13 @@ async def test_unrenderable_reaction_key_keeps_readable_prose(renderer):
         "\U0001f1fa\U0001f1f8\U0001f44d",  # a flag and a symbol are two emoji
         "\U0001f600\u20e3",  # a keycap mark completes only a keycap base
         "1\u20e3",  # the keycap sequence needs its variation selector too
+        "\U0001f3f4\U000e0067\U000e0062",  # a tag run without its cancel tag
+        "\U0001f44d\U000e0067\U000e007f",  # tag characters follow only the flag base
+        "\U0001f3f4\U000e0067x\U000e007f",  # a non-tag byte inside the tag run
+        (
+            "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f"
+            "\U0001f44d"
+        ),  # a completed tag sequence and a symbol are two emoji
     ],
 )
 async def test_multi_emoji_keys_keep_readable_prose(renderer, key):
@@ -315,6 +322,13 @@ async def test_multi_emoji_keys_keep_readable_prose(renderer, key):
         "👍\U0001f3fb",  # skin-tone modifier completes the same sequence
         "👨\u200d👩\u200d👧",  # one ZWJ-joined family emoji
         "\U0001f1fa\U0001f1f8",  # one regional-indicator pair forms a flag
+        "\U0001f3f4\U000e007f",  # the cancel-tag black flag completes a tag sequence
+        "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f",
+        # ...the England flag: one RGI tag sequence is one emoji
+        "\U0001f3f4\U000e0067\U000e0062\U000e0073\U000e0063\U000e0074\U000e007f",
+        # ...the Scotland flag
+        "\U0001f3f4\U000e0067\U000e0062\U000e0073\U000e0077\U000e0079\U000e007f",
+        # ...the Wales flag
     ],
 )
 async def test_single_sequence_keys_render_natively(renderer, key):

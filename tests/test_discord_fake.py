@@ -574,6 +574,35 @@ async def test_fake_delivers_the_native_reaction_payload_and_pins_the_flip():
             )
         )
         assert flag.native_message_id is None
+        # One complete emoji tag sequence is one subdivision flag.
+        england = await fake.deliver(
+            RenderingResult(
+                "source",
+                "discord_bridge",
+                SAMPLE_CHANNEL,
+                {
+                    "reaction": (
+                        "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e"
+                        "\U000e0067\U000e007f"
+                    ),
+                    "reaction_target": "18446744073709551615",
+                },
+            )
+        )
+        assert england.native_message_id is None
+        # An unclosed tag run is not an emoji and never reaches the wire.
+        with pytest.raises(AdapterPermanentError):
+            await fake.deliver(
+                RenderingResult(
+                    "source",
+                    "discord_bridge",
+                    SAMPLE_CHANNEL,
+                    {
+                        "reaction": "\U0001f3f4\U000e0067\U000e0062",
+                        "reaction_target": "18446744073709551615",
+                    },
+                )
+            )
         # Bases outside the symbol categories are emoji only in their
         # fully-qualified VS16 form; the bare text symbols stay invalid.
         for key in ("\u2194\ufe0f", "\u203c\ufe0f", "\u2049\ufe0f", "\u2139\ufe0f"):
