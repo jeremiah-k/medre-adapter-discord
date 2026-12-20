@@ -78,32 +78,20 @@ jobs:
         run: uv sync --project .core --locked --extra dev
       - name: Install SDK-free provider
         if: matrix.mode == 'fake'
-        run: uv pip install --python .core/.venv/bin/python --no-deps -e .
-      - name: Install provider and pinned native SDK
+        run: uv pip install --python .core/.venv/bin/python --no-deps .
+      - name: Install the adapter wheel and SDK with the selected core
         if: matrix.mode == 'sdk'
         run: |
           uv export --project .core --locked --extra dev --no-emit-project --no-hashes --output-file .core/sdk-constraints.txt
-          .core/.venv/bin/python - <<'PYCODE'
-          import pathlib, tomllib
-          from packaging.requirements import Requirement
-          project = tomllib.loads(pathlib.Path('pyproject.toml').read_text())['project']
-          sdk = [item for item in project['dependencies'] if Requirement(item).name != 'medre']
-          pathlib.Path('.core/sdk-requirements.txt').write_text('\n'.join(sdk) + '\n')
-          PYCODE
-          uv pip install --python .core/.venv/bin/python --constraint .core/sdk-constraints.txt -r .core/sdk-requirements.txt
-          uv pip install --python .core/.venv/bin/python --no-deps -e .
-      - name: Check installed dependencies
-        if: matrix.mode == 'sdk' && inputs.core_ref != ''
-        run: uv pip check --python .core/.venv/bin/python
+          uv pip install --python .core/.venv/bin/python --constraint .core/sdk-constraints.txt -e .core .
+          uv pip check --python .core/.venv/bin/python
       - name: Run deterministic provider contracts
         if: matrix.mode == 'fake'
         run: .core/.venv/bin/python -m pytest -q -ra -m "not sdk"
       - name: Run pinned SDK contracts
         if: matrix.mode == 'sdk'
         run: .core/.venv/bin/python -m pytest -q -ra -m sdk
-      - name: Build and inspect the installed wheel
+      - name: Inspect the installed wheel
         if: matrix.mode == 'fake' && matrix.python == '3.13'
         run: |
-          .core/.venv/bin/python -m build --wheel
-          uv pip install --python .core/.venv/bin/python --no-deps --force-reinstall dist/*.whl
           .core/.venv/bin/python -I -c "from importlib.metadata import distribution; s = next(e for e in distribution('medre-adapter-discord').entry_points if e.group == 'medre.adapters').load()(); assert s.transport == 'discord'; assert s.config.load().__module__ == 'medre.adapters.discord.config'"
