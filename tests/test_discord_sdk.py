@@ -2406,13 +2406,15 @@ async def test_same_target_edits_serialize_their_rest_attempts(gateway, monkeypa
         await adapter.stop()
 
 
-async def test_reaction_readd_after_removal_mints_a_new_event(gateway):
-    """A re-added reaction is a new Gateway event and keeps its own identity.
+async def test_reaction_readd_is_suppressed_as_the_same_fact(gateway):
+    """A re-added reaction maps onto the fact it re-asserts.
 
-    The event digest names one identity per (actor, key, removals-observed)
-    state: a replayed addition collapses onto the original, but an add after
-    a remove must not — without the observed removal the second addition
-    would be dropped as a duplicate of the first.
+    The recorded posture is adds-only: the identity names the reaction
+    fact (actor, key) alone, so a replayed addition collapses onto the
+    original and a removed-then-repeated reaction is suppressed as the
+    same fact — the documented asymmetry until a transition identity
+    lands. Removals, moderator clears, and per-emoji clears decode
+    nothing.
     """
     import hikari
 
@@ -2421,9 +2423,8 @@ async def test_reaction_readd_after_removal_mints_a_new_event(gateway):
     adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
     await adapter.start(ctx)
     add_listener = bot.listeners[hikari.GuildReactionAddEvent]
-    remove_listener = bot.listeners[hikari.GuildReactionDeleteEvent]
 
-    def add():
+    def add() -> SimpleNamespace:
         return SimpleNamespace(
             channel_id=11,
             message_id=51,
@@ -2433,17 +2434,6 @@ async def test_reaction_readd_after_removal_mints_a_new_event(gateway):
             emoji_name="\U0001f44d",
             emoji_id=None,
             is_animated=False,
-            is_burst=False,
-        )
-
-    def remove():
-        return SimpleNamespace(
-            channel_id=11,
-            message_id=51,
-            user_id=73,
-            guild_id=42,
-            emoji_name="\U0001f44d",
-            emoji_id=None,
             is_burst=False,
         )
 
@@ -2461,16 +2451,18 @@ async def test_reaction_readd_after_removal_mints_a_new_event(gateway):
         assert ctx.admit_inbound.await_count == 2
         assert ctx.admit_inbound.await_args.args[0].event_id == first
 
-        # Remove, then add again: a new Gateway event with a new identity.
-        await remove_listener(remove())
+        # A member removes the reaction and adds it again. The removal
+        # decodes nothing — no listener exists for it — so the addition the
+        # Gateway delivers next is the same (actor, key) fact and maps to
+        # the same identity: suppressed as the same fact, not minted anew.
         await add_listener(add())
         await drain()
         assert ctx.admit_inbound.await_count == 3
-        assert ctx.admit_inbound.await_args.args[0].event_id != first
+        assert ctx.admit_inbound.await_args.args[0].event_id == first
 
-        # A static custom mention pairs with its removal by the emoji id
-        # the session tracks occurrences under, and the re-add mints a new
-        # event.
+        # A custom mention carries the same (actor, key) identity; its
+        # re-add after an unobserved removal is the same suppressed fact.
+
         def custom_add() -> SimpleNamespace:
             return SimpleNamespace(
                 channel_id=11,
@@ -2484,308 +2476,13 @@ async def test_reaction_readd_after_removal_mints_a_new_event(gateway):
                 is_burst=False,
             )
 
-        def custom_remove() -> SimpleNamespace:
-            return SimpleNamespace(
-                channel_id=11,
-                message_id=51,
-                user_id=73,
-                guild_id=42,
-                emoji_name="shake",
-                emoji_id=999,
-                is_burst=False,
-            )
-
         await add_listener(custom_add())
         await drain()
         custom_first = ctx.admit_inbound.await_args.args[0].event_id
-        await remove_listener(custom_remove())
         await add_listener(custom_add())
         await drain()
         assert ctx.admit_inbound.await_count == 5
-        assert ctx.admit_inbound.await_args.args[0].event_id != custom_first
-    finally:
-        await adapter.stop()
-
-
-async def test_reaction_epoch_survives_memory_eviction(gateway):
-    """An evicted removal count never re-issues an earlier identity.
-
-    The bounded epoch memory forgets the entries it evicts; a removal
-    re-observed after eviction must resume above every identity the pair
-    already used, or the next genuine addition collapses onto its
-    predecessor and durable ingress drops it as a replay.
-    """
-    import hikari
-
-    from medre.adapters.discord.adapter import _REACTION_EPOCH_MEMORY
-
-    bot, _ = gateway
-    ctx = context()
-    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
-    await adapter.start(ctx)
-    add_listener = bot.listeners[hikari.GuildReactionAddEvent]
-    remove_listener = bot.listeners[hikari.GuildReactionDeleteEvent]
-
-    def add() -> SimpleNamespace:
-        return SimpleNamespace(
-            channel_id=11,
-            message_id=51,
-            user_id=73,
-            guild_id=42,
-            member=None,
-            emoji_name="\U0001f44d",
-            emoji_id=None,
-            is_animated=False,
-            is_burst=False,
-        )
-
-    def remove(*, user: int = 73, emoji_id: int | None = None) -> SimpleNamespace:
-        return SimpleNamespace(
-            channel_id=11,
-            message_id=51,
-            user_id=user,
-            guild_id=42,
-            emoji_name="\U0001f44d",
-            emoji_id=emoji_id,
-            is_burst=False,
-        )
-
-    async def drain():
-        async with asyncio.timeout(1):
-            await adapter._queue.join()
-
-    try:
-        await add_listener(add())
-        await drain()
-        await remove_listener(remove())
-        await add_listener(add())
-        await drain()
-        readded = ctx.admit_inbound.await_args.args[0].event_id
-        # The tracked pair lives under its exact string key before the
-        # fill: the removal record that must not survive is present.
-        tracked = ("11", "51", "73", "\U0001f44d")
-        assert tracked in adapter._reaction_epochs
-        # Other pairs fill the memory until the tracked entry evicts.
-        for offset in range(_REACTION_EPOCH_MEMORY):
-            await remove_listener(remove(user=1000 + offset, emoji_id=offset + 1))
-        assert tracked not in adapter._reaction_epochs
-        # The re-observed removal resumes above the identity already used.
-        await remove_listener(remove())
-        await add_listener(add())
-        await drain()
-        assert ctx.admit_inbound.await_count == 3
-        assert ctx.admit_inbound.await_args.args[0].event_id != readded
-    finally:
-        await adapter.stop()
-
-
-async def test_moderator_clears_mint_a_new_identity_for_the_readd(gateway):
-    """A re-add after a moderator clear is a new event, not a replay.
-
-    Clearing all reactions — or every instance of one emoji — ends the
-    occurrences the clear removed. A member re-adding the same emoji after
-    either clear must mint an identity no earlier addition used, and the
-    clear itself publishes no canonical removal.
-    """
-    import hikari
-
-    bot, _ = gateway
-    ctx = context()
-    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
-    await adapter.start(ctx)
-    add_listener = bot.listeners[hikari.GuildReactionAddEvent]
-    clear_all_listener = bot.listeners[hikari.GuildReactionDeleteAllEvent]
-    clear_emoji_listener = bot.listeners[hikari.GuildReactionDeleteEmojiEvent]
-
-    def add() -> SimpleNamespace:
-        return SimpleNamespace(
-            channel_id=11,
-            message_id=51,
-            user_id=73,
-            guild_id=42,
-            member=None,
-            emoji_name="\U0001f44d",
-            emoji_id=None,
-            is_animated=False,
-            is_burst=False,
-        )
-
-    def clear_all() -> SimpleNamespace:
-        return SimpleNamespace(channel_id=11, message_id=51, guild_id=42)
-
-    def clear_emoji(emoji: str = "\U0001f44d") -> SimpleNamespace:
-        return SimpleNamespace(
-            channel_id=11,
-            message_id=51,
-            guild_id=42,
-            emoji_name=emoji,
-            emoji_id=None,
-        )
-
-    async def drain():
-        async with asyncio.timeout(1):
-            await adapter._queue.join()
-
-    try:
-        await add_listener(add())
-        await drain()
-        first = ctx.admit_inbound.await_args.args[0].event_id
-        await clear_all_listener(clear_all())
-        await drain()
-        assert ctx.admit_inbound.await_count == 1
-        await add_listener(add())
-        await drain()
-        assert ctx.admit_inbound.await_count == 2
-        recleared = ctx.admit_inbound.await_args.args[0].event_id
-        assert recleared != first
-        # Clearing another emoji's instances leaves this occurrence alone:
-        # the unchanged addition replays onto the identity it already
-        # carried instead of minting a second event.
-        await clear_emoji_listener(clear_emoji("\u2764\ufe0f"))
-        await drain()
-        assert ctx.admit_inbound.await_count == 2
-        await add_listener(add())
-        await drain()
-        assert ctx.admit_inbound.await_count == 3
-        assert ctx.admit_inbound.await_args.args[0].event_id == recleared
-        # Clearing the emoji's own instances advances: the re-add mints
-        # an identity neither earlier addition used.
-        await clear_emoji_listener(clear_emoji())
-        await drain()
-        assert ctx.admit_inbound.await_count == 3
-        await add_listener(add())
-        await drain()
-        assert ctx.admit_inbound.await_count == 4
-        final = ctx.admit_inbound.await_args.args[0].event_id
-        assert final != first
-        assert final != recleared
-    finally:
-        await adapter.stop()
-
-
-async def test_custom_emoji_occurrences_track_the_emoji_id(gateway):
-    """A custom emoji's occurrences pair by id across renames.
-
-    The occurrence identity is the custom emoji id: a removal observed
-    after the emoji was renamed pairs with the addition recorded under
-    the earlier name, so the re-addition still mints a new identity — and
-    a removal that carries only the id, no name, pairs too.
-    """
-    import hikari
-
-    bot, _ = gateway
-    ctx = context()
-    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
-    await adapter.start(ctx)
-    add_listener = bot.listeners[hikari.GuildReactionAddEvent]
-    remove_listener = bot.listeners[hikari.GuildReactionDeleteEvent]
-
-    def add(name: str = "shake") -> SimpleNamespace:
-        return SimpleNamespace(
-            channel_id=11,
-            message_id=51,
-            user_id=73,
-            guild_id=42,
-            member=None,
-            emoji_name=name,
-            emoji_id=999,
-            is_animated=False,
-            is_burst=False,
-        )
-
-    def remove(name: str | None = "hello") -> SimpleNamespace:
-        return SimpleNamespace(
-            channel_id=11,
-            message_id=51,
-            user_id=73,
-            guild_id=42,
-            emoji_name=name,
-            emoji_id=999,
-            is_burst=False,
-        )
-
-    async def drain():
-        async with asyncio.timeout(1):
-            await adapter._queue.join()
-
-    try:
-        await add_listener(add())
-        await drain()
-        first = ctx.admit_inbound.await_args.args[0].event_id
-        assert ctx.admit_inbound.await_args.args[0].payload == {"key": "<:shake:999>"}
-        # The removal arrives under the emoji's new name; the record still
-        # lands under the id both names shared.
-        await remove_listener(remove("hello"))
-        assert ("11", "51", "73", "#999") in adapter._reaction_epochs
-        await add_listener(add())
-        await drain()
-        assert ctx.admit_inbound.await_count == 2
-        assert ctx.admit_inbound.await_args.args[0].event_id != first
-        # A removal carrying only the id pairs with the same occurrence.
-        await remove_listener(remove(None))
-        await add_listener(add())
-        await drain()
-        assert ctx.admit_inbound.await_count == 3
-        assert ctx.admit_inbound.await_args.args[0].event_id != first
-    finally:
-        await adapter.stop()
-
-
-async def test_reaction_identity_after_a_restart_stays_out_of_the_dedup_range(
-    gateway,
-):
-    """A fresh process never re-issues an identity durable dedup holds.
-
-    The epoch memory is not persisted: a restart forgets every removal
-    record. The process floor is seeded past every epoch an earlier
-    process issued, so a re-addition observed after a restart mints an
-    identity the durable deduplication range does not hold instead of
-    collapsing onto the pre-restart addition it followed.
-    """
-    import hikari
-
-    bot, _ = gateway
-    ctx = context()
-    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
-    await adapter.start(ctx)
-    add_listener = bot.listeners[hikari.GuildReactionAddEvent]
-
-    def add() -> SimpleNamespace:
-        return SimpleNamespace(
-            channel_id=11,
-            message_id=51,
-            user_id=73,
-            guild_id=42,
-            member=None,
-            emoji_name="\U0001f44d",
-            emoji_id=None,
-            is_animated=False,
-            is_burst=False,
-        )
-
-    async def drain():
-        async with asyncio.timeout(1):
-            await adapter._queue.join()
-
-    try:
-        await add_listener(add())
-        await drain()
-        before = ctx.admit_inbound.await_args.args[0].event_id
-    finally:
-        await adapter.stop()
-
-    # A fresh adapter is the restart: the records are empty and the floor
-    # seeds above the earlier process's epochs. The fixture's listener
-    # table is re-read so the dispatch reaches the fresh session.
-    ctx = context()
-    adapter = DiscordAdapter(DiscordConfig("discord_bridge", ("11",), "secret"))
-    await adapter.start(ctx)
-    add_listener = bot.listeners[hikari.GuildReactionAddEvent]
-    try:
-        await add_listener(add())
-        await drain()
-        after = ctx.admit_inbound.await_args.args[0].event_id
-        assert after != before
+        assert ctx.admit_inbound.await_args.args[0].event_id == custom_first
     finally:
         await adapter.stop()
 

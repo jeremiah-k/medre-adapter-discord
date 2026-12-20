@@ -98,11 +98,8 @@ class DiscordSession:
         logger: logging.Logger,
         on_typing: Callable[[str, str, datetime], Awaitable[None]] | None = None,
         on_reaction: (
-            Callable[[str, str, str, str | None, str, str, str], None] | None
+            Callable[[str, str, str, str | None, str, str], None] | None
         ) = None,
-        on_reaction_removed: Callable[[str, str, str, str], None] | None = None,
-        on_reactions_cleared: Callable[[str, str], None] | None = None,
-        on_reactions_cleared_emoji: Callable[[str, str, str], None] | None = None,
         on_edit: (
             Callable[[str, str, str, datetime, str, str, str | None], None] | None
         ) = None,
@@ -193,38 +190,6 @@ class DiscordSession:
                 return
             await on_typing(str(event.channel_id), str(event.user_id), event.timestamp)
 
-        def occurrence_key(event: hikari.GuildReactionAddEvent) -> str | None:
-            # The rename-stable identity one occurrence is tracked under:
-            # custom emoji key by their id, so a rename never orphans the
-            # occurrences recorded under the earlier name, and a custom id
-            # with no name still keys by the id that is its only stable
-            # part. Unicode emoji key by their exact sequence. A burst
-            # (super) reaction shares the normal reaction's occurrence:
-            # Discord tracks one user-and-emoji pair across both forms, and
-            # the per-emoji clear event carries no burst flag, so a scoped
-            # clear can end both forms only under one identity.
-            if event.emoji_id is None:
-                name = event.emoji_name
-                return name if isinstance(name, str) and name.strip() else None
-            return f"#{event.emoji_id}"
-
-        async def on_reaction_remove(event: hikari.GuildReactionDeleteEvent) -> None:
-            # A removal is not mapped as an event; it only distinguishes a
-            # later re-addition of the same emoji from a replayed one.
-            if not self._ready or int(event.channel_id) not in self._channels:
-                return
-            if on_reaction_removed is None:
-                return
-            occurrence = occurrence_key(event)
-            if occurrence is None:
-                return
-            on_reaction_removed(
-                str(event.channel_id),
-                str(event.message_id),
-                str(event.user_id),
-                occurrence,
-            )
-
         def reaction_token(event: hikari.GuildReactionAddEvent) -> str | None:
             # The presentation token: a Unicode character or a custom
             # <:name:id>/<a:name:id> mention. A custom id without a name has
@@ -239,36 +204,6 @@ class DiscordSession:
                 return f"<{'a' if event.is_animated else ''}:{name}:{event.emoji_id}>"
             return f"#{event.emoji_id}"
 
-        async def on_reactions_clear(event: hikari.GuildReactionDeleteAllEvent) -> None:
-            # A moderator clear ends the reaction occurrences it removed;
-            # the identity tracker learns it so a member re-adding the same
-            # emoji afterwards is never a replay of a pre-clear addition.
-            # The clear itself publishes nothing.
-            if not self._ready or int(event.channel_id) not in self._channels:
-                return
-            if on_reactions_cleared is None:
-                return
-            on_reactions_cleared(str(event.channel_id), str(event.message_id))
-
-        async def on_reaction_emoji_clear(
-            event: hikari.GuildReactionDeleteEmojiEvent,
-        ) -> None:
-            # Clearing every instance of one emoji ends exactly those
-            # occurrences: the cleared emoji's own scope advances, and the
-            # unchanged occurrences of every other emoji on the message
-            # keep replaying onto their own identities. The clear itself
-            # publishes nothing.
-            if not self._ready or int(event.channel_id) not in self._channels:
-                return
-            if on_reactions_cleared_emoji is None:
-                return
-            occurrence = occurrence_key(event)
-            if occurrence is None:
-                return
-            on_reactions_cleared_emoji(
-                str(event.channel_id), str(event.message_id), occurrence
-            )
-
         async def on_reaction_add(event: hikari.GuildReactionAddEvent) -> None:
             if not self._ready or int(event.channel_id) not in self._channels:
                 return
@@ -282,9 +217,6 @@ class DiscordSession:
             token = reaction_token(event)
             if token is None:
                 return
-            occurrence = occurrence_key(event)
-            if occurrence is None:
-                return
             member = event.member
             on_reaction(
                 str(event.channel_id),
@@ -293,7 +225,6 @@ class DiscordSession:
                 member.display_name if member else None,
                 str(event.guild_id),
                 token,
-                occurrence,
             )
 
         async def on_update(event: hikari.GuildMessageUpdateEvent) -> None:
@@ -341,11 +272,6 @@ class DiscordSession:
         self.bot.subscribe(hikari.GuildMessageCreateEvent, on_create)
         self.bot.subscribe(hikari.GuildTypingEvent, on_typing_event)
         self.bot.subscribe(hikari.GuildReactionAddEvent, on_reaction_add)
-        self.bot.subscribe(hikari.GuildReactionDeleteEvent, on_reaction_remove)
-        self.bot.subscribe(hikari.GuildReactionDeleteAllEvent, on_reactions_clear)
-        self.bot.subscribe(
-            hikari.GuildReactionDeleteEmojiEvent, on_reaction_emoji_clear
-        )
         self.bot.subscribe(hikari.GuildMessageUpdateEvent, on_update)
         self.bot.subscribe(hikari.GuildMessageDeleteEvent, on_delete_event)
 
