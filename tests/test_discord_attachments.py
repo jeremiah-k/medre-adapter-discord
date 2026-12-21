@@ -153,11 +153,14 @@ async def test_fake_delivers_the_retained_attachment_payload():
             result({"text": "a caption", "attachment": hello_descriptor()})
         )
         assert handoff.native_message_id is not None
+        # The fake records the measured facts of the seam-driven load — the
+        # verified bytes themselves stay in the seam's bounded retention, so
+        # the fake never accumulates unbounded byte copies of its own.
         assert fake.delivered_attachments == [
             {
                 "content_ref": hello_descriptor()["content_ref"],
-                "data": b"hello",
                 "filename": "hello.txt",
+                "size_bytes": 5,
             }
         ]
     finally:
@@ -204,6 +207,36 @@ async def test_fake_deliver_honors_the_attachment_transfer_budgets():
         ctx.attachments = slow
         with pytest.raises(AdapterSendError, match="deadline"):
             await fake.deliver(result({"text": "", "attachment": hello_descriptor()}))
+    finally:
+        await fake.stop()
+
+
+async def test_fake_delivered_attachment_history_stays_bounded():
+    # The delivery history caps itself like every family fake's tracking
+    # lists: a long smoke run cannot accumulate unbounded retained-byte
+    # copies, and the oldest facts evict first.
+    fake = FakeDiscordAdapter("discord_bridge")
+    refs = [
+        "sha256:" + hashlib.sha256(str(n).encode()).hexdigest() for n in range(1005)
+    ]
+    await fake.start(context(attachments=attachment_seam({ref: b"x" for ref in refs})))
+    try:
+        for ref in refs:
+            descriptor = {**hello_descriptor(), "content_ref": ref}
+            await fake.deliver(result({"text": "", "attachment": descriptor}))
+        assert len(fake.delivered_attachments) == 1000
+        # The declared descriptor size (5) never overrides the measured
+        # length of the bytes the seam returned (1).
+        assert fake.delivered_attachments[0] == {
+            "content_ref": refs[5],
+            "filename": "hello.txt",
+            "size_bytes": 1,
+        }
+        assert fake.delivered_attachments[-1] == {
+            "content_ref": refs[-1],
+            "filename": "hello.txt",
+            "size_bytes": 1,
+        }
     finally:
         await fake.stop()
 

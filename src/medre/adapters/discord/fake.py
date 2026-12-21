@@ -36,6 +36,11 @@ from .profile import CAPABILITIES, VERSION
 # and stay unique positive decimals usable as reply targets.
 _NATIVE_IDS = {}
 
+# The delivery history is a bounded observation surface, like every family
+# fake's tracking lists: it records the measured facts of each seam-driven
+# load, never the verified byte payloads themselves.
+_MAX_DELIVERED_ATTACHMENTS = 1000
+
 
 def _next_native_id(adapter_id: str) -> str:
     allocator = _NATIVE_IDS.get(adapter_id)
@@ -57,9 +62,12 @@ class FakeDiscordAdapter(AdapterContract):
         self._capabilities = CAPABILITIES
         self.ctx: AdapterContext | None = None
         self.last_typing: TypingUpdate | None = None
-        # Retained attachment bytes the fake loaded for delivery, recorded
-        # so parity tests can assert the same seam-driven load the real
-        # adapter performs before any upload.
+        # Measured facts of the retained attachment loads the fake performed
+        # for delivery — content reference, filename, and measured byte
+        # length — recorded so parity tests can assert the same seam-driven
+        # load the real adapter performs before any upload. The verified
+        # bytes stay in the seam's bounded retention; the fake retains no
+        # byte copies and caps this history.
         self.delivered_attachments: list[dict[str, object]] = []
 
     async def send_typing(self, update: TypingUpdate) -> None:
@@ -169,10 +177,11 @@ class FakeDiscordAdapter(AdapterContract):
                     self.delivered_attachments.append(
                         {
                             "content_ref": descriptor.content_ref,
-                            "data": data,
                             "filename": descriptor.filename,
+                            "size_bytes": len(data),
                         }
                     )
+                    del self.delivered_attachments[:-_MAX_DELIVERED_ATTACHMENTS]
 
                 await deliver_retained_attachment(
                     self.ctx, result.event_id, descriptor.content_ref or "", record
