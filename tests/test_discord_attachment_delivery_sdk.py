@@ -243,6 +243,33 @@ async def test_deliver_bounds_the_attachment_caption(gateway):
         await adapter.stop()
 
 
+async def test_deliver_refuses_retained_content_over_the_current_ceiling(gateway):
+    # The seam verifies association and integrity, never the current limit:
+    # retained content admitted under a larger cap can outlive a reduced
+    # one, and the descriptor's declared size is not the authority. The
+    # measured length refuses permanently before the upload — nothing is
+    # submitted and the verdict is not acceptance-unknown.
+    seam = attachment_seam({hello_ref(): b"hello"})
+    reduced = AttachmentRuntimeSeam(
+        policy=AttachmentPolicyState(
+            enabled=True,
+            max_attachment_bytes=4,
+            transfer_timeout_seconds=seam.policy.transfer_timeout_seconds,
+        ),
+        permits=seam.permits,
+        content=seam.content,
+    )
+    adapter = await started_adapter(context(attachments=reduced))
+    try:
+        with pytest.raises(AdapterPermanentError, match="ceiling"):
+            await adapter.deliver(
+                result({"text": "", "attachment": hello_descriptor()})
+            )
+        assert gateway.rest.create_message.await_count == 0
+    finally:
+        await adapter.stop()
+
+
 async def test_deliver_holds_one_transfer_permit_across_load_and_upload(gateway):
     seam = attachment_seam({hello_ref(): b"hello"}, max_concurrent=1)
     held: dict[str, int] = {}

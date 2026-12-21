@@ -532,13 +532,18 @@ async def deliver_retained_attachment(
     against the same budget as its fetch, and ``send`` runs inside that
     span as the only wire step. Refusals are permanent when the content
     can never come back (policy disabled, association missing, blob gone,
-    integrity failed) and transient when the transfer only ran out of
-    budget before the wire (permits, a deadline that expired during the
-    load). A deadline that expired after ``send`` was entered may have put
-    the multipart request on the wire, so it classifies as permanent
-    acceptance-unknown — replaying would post a second message, because
-    the nonce is advisory — while one that expired before it stays
-    transient. Shared by the real adapter and the fake.
+    integrity failed, a measured length beyond the current per-attachment
+    ceiling) and transient when the transfer only ran out of budget before
+    the wire (permits, a deadline that expired during the load). The load
+    is re-checked against the current cap because the content access
+    verifies association and integrity, never the limit: retained content
+    admitted under a larger cap can outlive a reduced one, and the
+    descriptor's declared size is not the authority. A deadline that
+    expired after ``send`` was entered may have put the multipart request
+    on the wire, so it classifies as permanent acceptance-unknown —
+    replaying would post a second message, because the nonce is advisory —
+    while one that expired before it stays transient. Shared by the real
+    adapter and the fake.
     """
     seam = ctx.attachments if ctx is not None else None
     if seam is None or not seam.policy.enabled:
@@ -559,6 +564,15 @@ async def deliver_retained_attachment(
         async with seam.permits.acquire():
             async with asyncio.timeout(seam.policy.transfer_timeout_seconds):
                 stored = await seam.content.load_for_event(event_id, content_ref)
+                # The measured length is the authority a descriptor can
+                # never override, and this refusal lands before the send:
+                # nothing reached the wire, so it is permanent, never
+                # acceptance-unknown.
+                if len(stored.data) > seam.policy.max_attachment_bytes:
+                    raise AdapterPermanentError(
+                        "Discord attachment content exceeds the configured"
+                        " per-attachment byte ceiling"
+                    ) from None
                 return await send_once(stored.data)
     except AttachmentContentUnavailableError as exc:
         raise AdapterPermanentError(

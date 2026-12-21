@@ -202,6 +202,52 @@ async def test_fake_deliver_refuses_a_disabled_attachment_policy():
         await fake.stop()
 
 
+async def test_fake_deliver_keeps_retained_content_at_the_exact_ceiling():
+    # The measured length is the authority: content exactly at the current
+    # cap delivers, and the descriptor's declared size never widens it.
+    fake = FakeDiscordAdapter("discord_bridge")
+    ref = hello_descriptor()["content_ref"]
+    seam = attachment_seam({ref: b"hello"}, max_attachment_bytes=5)
+    await fake.start(context(attachments=seam))
+    try:
+        handoff = await fake.deliver(
+            result({"text": "", "attachment": hello_descriptor()})
+        )
+        assert handoff.native_message_id is not None
+        assert fake.delivered_attachments == [
+            {"content_ref": ref, "filename": "hello.txt", "size_bytes": 5}
+        ]
+    finally:
+        await fake.stop()
+
+
+async def test_fake_deliver_refuses_retained_content_over_the_current_ceiling():
+    # The seam verifies association and integrity, never the current limit:
+    # retained content admitted under a larger cap can outlive a reduced
+    # one, and the descriptor's declared size is not the authority. The
+    # measured length refuses permanently before the send, so nothing
+    # reaches the record and the verdict is not acceptance-unknown.
+    fake = FakeDiscordAdapter("discord_bridge")
+    ref = hello_descriptor()["content_ref"]
+    seam = attachment_seam({ref: b"hello"})
+    reduced = AttachmentRuntimeSeam(
+        policy=AttachmentPolicyState(
+            enabled=True,
+            max_attachment_bytes=4,
+            transfer_timeout_seconds=seam.policy.transfer_timeout_seconds,
+        ),
+        permits=seam.permits,
+        content=seam.content,
+    )
+    await fake.start(context(attachments=reduced))
+    try:
+        with pytest.raises(AdapterPermanentError, match="ceiling"):
+            await fake.deliver(result({"text": "", "attachment": hello_descriptor()}))
+        assert fake.delivered_attachments == []
+    finally:
+        await fake.stop()
+
+
 async def test_fake_deliver_honors_the_attachment_transfer_budgets():
     fake = FakeDiscordAdapter("discord_bridge")
     seam = attachment_seam(
