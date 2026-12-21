@@ -11,7 +11,7 @@ import unicodedata
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from medre.core.contracts import (
     AdapterContext,
@@ -515,6 +515,38 @@ def send_nonce(
     return hashlib.sha256(identity.encode()).hexdigest()[:25]
 
 
+async def _release_after_read(
+    read_task: asyncio.Future[Any],
+    permit_cm: contextlib.AbstractAsyncContextManager[None],
+) -> None:
+    """Release one transfer permit only after its stalled read stops.
+
+    The deadline or a cancellation cuts the waiter, not the worker: this
+    reaper keeps the permit held until the actual read finishes, so the
+    concurrency limit still counts the read that is still running and no
+    replacement read can start in its place.
+    """
+    try:
+        await read_task
+    except Exception:  # nosec B110 - the stalled result is discarded
+        pass
+    finally:
+        await permit_cm.__aexit__(None, None, None)
+
+
+# Reapers that keep a transfer permit held while a stalled blob read
+# drains past its deadline. Strong references only: asyncio keeps weak
+# ones and would drop a running task.
+_STALLED_READS: set[asyncio.Task[None]] = set()
+
+
+def _reap_after_read(read_task: asyncio.Future[Any], permit_cm: Any) -> None:
+    """Hand one held permit to a reaper until the actual read stops."""
+    reaper = asyncio.ensure_future(_release_after_read(read_task, permit_cm))
+    reaper.add_done_callback(_STALLED_READS.discard)
+    _STALLED_READS.add(reaper)
+
+
 _T = TypeVar("_T")
 
 
@@ -560,20 +592,36 @@ async def deliver_retained_attachment(
         entered_send = True
         return await send(data)
 
+    permit_cm = seam.permits.acquire()
+    held = False
     try:
-        async with seam.permits.acquire():
-            async with asyncio.timeout(seam.policy.transfer_timeout_seconds):
-                stored = await seam.content.load_for_event(event_id, content_ref)
-                # The measured length is the authority a descriptor can
-                # never override, and this refusal lands before the send:
-                # nothing reached the wire, so it is permanent, never
-                # acceptance-unknown.
-                if len(stored.data) > seam.policy.max_attachment_bytes:
-                    raise AdapterPermanentError(
-                        "Discord attachment content exceeds the configured"
-                        " per-attachment byte ceiling"
-                    ) from None
-                return await send_once(stored.data)
+        await permit_cm.__aenter__()
+        held = True
+        load_task = asyncio.ensure_future(
+            seam.content.load_for_event(event_id, content_ref)
+        )
+        async with asyncio.timeout(seam.policy.transfer_timeout_seconds):
+            try:
+                stored = await asyncio.shield(load_task)
+            except asyncio.CancelledError:
+                # The deadline or a shutdown cancellation cut the waiter,
+                # not the load: the worker keeps draining past this wait,
+                # so the permit must keep counting the stalled transfer —
+                # hand it to a reaper that releases only once the actual
+                # load stops.
+                held = False
+                _reap_after_read(load_task, permit_cm)
+                raise
+            # The measured length is the authority a descriptor can
+            # never override, and this refusal lands before the send:
+            # nothing reached the wire, so it is permanent, never
+            # acceptance-unknown.
+            if len(stored.data) > seam.policy.max_attachment_bytes:
+                raise AdapterPermanentError(
+                    "Discord attachment content exceeds the configured"
+                    " per-attachment byte ceiling"
+                ) from None
+            return await send_once(stored.data)
     except AttachmentContentUnavailableError as exc:
         raise AdapterPermanentError(
             f"Discord attachment content is unavailable: {exc.reason}"
@@ -591,6 +639,9 @@ async def deliver_retained_attachment(
         raise AdapterSendError(
             "Discord attachment transfer exceeded the configured deadline"
         ) from None
+    finally:
+        if held:
+            await permit_cm.__aexit__(None, None, None)
 
 
 def validate_retained_attachment(value: object) -> str:

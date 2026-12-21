@@ -14,17 +14,24 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import threading
+import time
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from medre.core.contracts import AdapterContext, AdapterPermanentError
+from medre.core.contracts import (
+    AdapterContext,
+    AdapterPermanentError,
+    AdapterSendError,
+)
 from medre.core.ingress import (
     AttachmentContentUnavailableError,
     AttachmentPolicyState,
     AttachmentRuntimeSeam,
     AttachmentTransferPermits,
+    AttachmentTransferPermitTimeoutError,
     StoredAttachmentContent,
 )
 from medre.core.ingress.types import AdmissionResult
@@ -219,6 +226,106 @@ async def test_deliver_lets_a_slow_upload_run_past_the_fixed_send_timeout(gatewa
         assert handoff.native_message_id == "1234"
         upload = gateway.rest.create_message.await_args
         assert upload.args[1] == "a caption"
+    finally:
+        await adapter.stop()
+
+
+class StalledContent:
+    """Retained content whose load blocks in a worker past any deadline."""
+
+    def __init__(self, inner, started, release):
+        self.inner = inner
+        self.started = started
+        self.release = release
+
+    async def load_for_event(self, event_id, content_ref):
+        await asyncio.to_thread(self._stall)
+        return await self.inner.load_for_event(event_id, content_ref)
+
+    def _stall(self):
+        self.started.set()
+        self.release.wait(5.0)
+
+
+def stalled_seam(started, release, timeout):
+    return AttachmentRuntimeSeam(
+        policy=AttachmentPolicyState(
+            enabled=True,
+            max_attachment_bytes=10_485_760,
+            transfer_timeout_seconds=timeout,
+        ),
+        permits=AttachmentTransferPermits(
+            max_concurrent=1, acquire_timeout_seconds=0.5
+        ),
+        content=StalledContent(_Retained({hello_ref(): b"hello"}), started, release),
+    )
+
+
+async def test_deliver_deadline_keeps_the_permit_until_the_load_stops(gateway):
+    """A stalled retained load past the deadline still counts against the cap."""
+    started = threading.Event()
+    release = threading.Event()
+    seam = stalled_seam(started, release, timeout=0.05)
+    adapter = await started_adapter(context(attachments=seam))
+    try:
+        start = time.monotonic()
+        with pytest.raises(AdapterSendError, match="deadline"):
+            await adapter.deliver(
+                result({"text": "", "attachment": hello_descriptor()})
+            )
+        # The configured deadline surfaces well below the simulated load;
+        # the load itself is still draining in its worker.
+        assert time.monotonic() - start < 1.0
+        assert await asyncio.to_thread(started.wait, 5.0)
+        # The permit stays held while the load runs: no replacement
+        # transfer can start in its place.
+        with pytest.raises(AttachmentTransferPermitTimeoutError):
+            async with seam.permits.acquire():
+                pass
+        release.set()
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                async with seam.permits.acquire():
+                    break
+            except AttachmentTransferPermitTimeoutError:
+                # A permit that never returns is a leak the loop must
+                # report, not spin on forever.
+                assert (
+                    time.monotonic() < deadline
+                ), "the reaper never released the transfer permit"
+                await asyncio.sleep(0.05)
+    finally:
+        await adapter.stop()
+
+
+async def test_deliver_cancellation_keeps_the_load_permit(gateway):
+    """A cancelled delivery hands the load's permit to the reaper."""
+    started = threading.Event()
+    release = threading.Event()
+    seam = stalled_seam(started, release, timeout=60.0)
+    adapter = await started_adapter(context(attachments=seam))
+    try:
+        delivery = asyncio.ensure_future(
+            adapter.deliver(result({"text": "", "attachment": hello_descriptor()}))
+        )
+        assert await asyncio.to_thread(started.wait, 5.0)
+        delivery.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await delivery
+        # The shielded load keeps running, and its permit keeps counting.
+        with pytest.raises(AttachmentTransferPermitTimeoutError):
+            async with seam.permits.acquire():
+                pass
+        release.set()
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                async with seam.permits.acquire():
+                    break
+            except AttachmentTransferPermitTimeoutError:
+                assert time.monotonic() < deadline, "permit leaked after cancel"
+                await asyncio.sleep(0.05)
     finally:
         await adapter.stop()
 
