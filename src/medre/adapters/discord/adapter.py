@@ -1098,10 +1098,15 @@ class DiscordAdapter(AdapterContract):
         try:
             async with seam.permits.acquire():
                 async with asyncio.timeout(seam.policy.transfer_timeout_seconds):
-                    async for chunk in attachment.chunks():
-                        buffer.extend(chunk)
-                        if len(buffer) > ceiling:
-                            raise AttachmentFetchRefused("oversized")
+                    # aclosing binds the stream context to this permit
+                    # scope: a refusal mid-read closes the reader here
+                    # instead of leaving an open CDN response to finalizer
+                    # timing.
+                    async with contextlib.aclosing(attachment.chunks()) as chunks:
+                        async for chunk in chunks:
+                            buffer.extend(chunk)
+                            if len(buffer) > ceiling:
+                                raise AttachmentFetchRefused("oversized")
         except (AttachmentFetchRefused, TimeoutError):
             # A refused read stays terminal as raised; the TimeoutError
             # family — permit expiry subclasses it, the configured deadline

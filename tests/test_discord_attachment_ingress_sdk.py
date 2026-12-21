@@ -120,6 +120,7 @@ def wire_attachment(*, reader=None, consumed=None, size=5, **overrides):
     async def stream():
         yield reader()
 
+    fields: dict[str, object] = {"stream": stream, **overrides}
     return SimpleNamespace(
         id=77,
         filename="hello.txt",
@@ -134,8 +135,7 @@ def wire_attachment(*, reader=None, consumed=None, size=5, **overrides):
         is_ephemeral=False,
         duration=None,
         waveform=None,
-        stream=stream,
-        **overrides,
+        **fields,
     )
 
 
@@ -473,5 +473,73 @@ async def test_text_only_messages_still_decode_as_text(gateway):
         assert args.args[0].event_kind == "message.text"
         assert args.args[0].payload == {"text": "Example text"}
         assert args.kwargs.get("attachment") is None
+    finally:
+        await adapter.stop()
+
+
+class _TrackedPermits:
+    """Permit gate recording each release beside the reader's closure."""
+
+    def __init__(self, inner, events: list[str]) -> None:
+        self._inner = inner
+        self._events = events
+
+    def acquire(self):
+        inner_cm = self._inner.acquire()
+        events = self._events
+
+        class _Permit:
+            async def __aenter__(self):
+                return await inner_cm.__aenter__()
+
+            async def __aexit__(self, *exc_info):
+                try:
+                    return await inner_cm.__aexit__(*exc_info)
+                finally:
+                    events.append("released")
+
+        return _Permit()
+
+
+async def test_gateway_closes_the_reader_inside_the_permit_scope(gateway):
+    from contextlib import asynccontextmanager
+
+    import hikari
+
+    # An oversize refusal closes the chunk iterator — and with it the CDN
+    # stream context — while the read's permit is still held, so the open
+    # response never outlives the transfer it belonged to.
+    events: list[str] = []
+    seam = AttachmentRuntimeSeam(
+        policy=AttachmentPolicyState(
+            enabled=True,
+            max_attachment_bytes=3,
+            transfer_timeout_seconds=60.0,
+        ),
+        permits=_TrackedPermits(
+            AttachmentTransferPermits(max_concurrent=1, acquire_timeout_seconds=0.5),
+            events,
+        ),
+        content=_Retained({}),
+    )
+    ctx = context(attachments=seam)
+    adapter = await started_adapter(gateway, ctx)
+    try:
+        listen = gateway.listeners[hikari.GuildMessageCreateEvent]
+
+        @asynccontextmanager
+        async def tracked_stream():
+            try:
+                yield tracked_chunks([b"hello", b"!"])()
+            finally:
+                events.append("closed")
+
+        body = wire_attachment(size=1, stream=tracked_stream)
+        await listen(incoming(content=None, attachments=(body,)))
+        await adapter._queue.join()
+        args = ctx.admit_inbound.await_args
+        assert args is not None
+        assert args.args[0].payload["attachment"]["unavailable_reason"] == "oversized"
+        assert events == ["closed", "released"]
     finally:
         await adapter.stop()
