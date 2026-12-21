@@ -178,6 +178,30 @@ async def test_fake_deliver_requires_the_attachment_policy_for_retained_content(
         await fake.stop()
 
 
+async def test_fake_deliver_refuses_a_disabled_attachment_policy():
+    # The shared seam check refuses permanently when the runtime policy is
+    # disabled, not only when no seam exists: the load is never attempted,
+    # so no content reaches the fake's delivery record.
+    fake = FakeDiscordAdapter("discord_bridge")
+    seam = attachment_seam({hello_descriptor()["content_ref"]: b"hello"})
+    disabled = AttachmentRuntimeSeam(
+        policy=AttachmentPolicyState(
+            enabled=False,
+            max_attachment_bytes=seam.policy.max_attachment_bytes,
+            transfer_timeout_seconds=seam.policy.transfer_timeout_seconds,
+        ),
+        permits=seam.permits,
+        content=seam.content,
+    )
+    await fake.start(context(attachments=disabled))
+    try:
+        with pytest.raises(AdapterPermanentError, match="attachment policy"):
+            await fake.deliver(result({"text": "", "attachment": hello_descriptor()}))
+        assert fake.delivered_attachments == []
+    finally:
+        await fake.stop()
+
+
 async def test_fake_deliver_honors_the_attachment_transfer_budgets():
     fake = FakeDiscordAdapter("discord_bridge")
     seam = attachment_seam(
