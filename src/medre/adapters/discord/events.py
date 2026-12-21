@@ -89,6 +89,71 @@ def message_event(
     )
 
 
+def file_event(
+    adapter_id: str,
+    *,
+    channel: str,
+    message_id: str,
+    text: str,
+    timestamp: datetime,
+    guild_id: str,
+    author_id: str,
+    author_name: str,
+    attachment: dict[str, object],
+    native_attachment_id: str | None,
+    attachment_count: int,
+    reply_reference: tuple[str, str] | None = None,
+) -> CanonicalEvent:
+    """One native message file transfer with its primary attachment.
+
+    A Discord message carries its attachments beside any caption text; the
+    first native attachment is the primary one and the total count is kept
+    in the adapter's native metadata namespace so a multi-attachment
+    message never silently pretends to carry one file. The descriptor is
+    the core-owned canonical seam: transport provenance (CDN URLs,
+    attachment ids) stays out of it and lives in the native namespace.
+    """
+    relations: tuple[EventRelation, ...] = ()
+    if reply_reference is not None:
+        ref_channel, ref_message = reply_reference
+        relations = (
+            EventRelation(
+                relation_type="reply",
+                target_event_id=None,
+                target_native_ref=NativeRef(adapter_id, ref_channel, ref_message),
+                key=None,
+                fallback_text=None,
+            ),
+        )
+    native: dict[str, object] = {
+        "schema_version": 1,
+        "guild_id": guild_id,
+        "author_id": author_id,
+        "author_name": author_name,
+        "attachment_count": attachment_count,
+    }
+    if native_attachment_id is not None:
+        native["attachment_id"] = native_attachment_id
+    payload: dict[str, object] = {"attachment": attachment}
+    if text:
+        payload["text"] = text
+    return CanonicalEvent(
+        event_id=f"discord:{adapter_id}:{channel}:{message_id}",
+        event_kind=EventKind.MESSAGE_FILE,
+        schema_version=1,
+        timestamp=timestamp,
+        source_adapter=adapter_id,
+        source_transport_id="discord",
+        source_channel_id=channel,
+        parent_event_id=None,
+        lineage=(),
+        relations=relations,
+        payload=payload,
+        metadata=EventMetadata(native=NativeMetadata(data={"discord": native})),
+        source_native_ref=NativeRef(adapter_id, channel, message_id),
+    )
+
+
 def reaction_event(
     adapter_id: str,
     *,

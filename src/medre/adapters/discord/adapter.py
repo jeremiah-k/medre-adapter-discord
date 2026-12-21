@@ -8,7 +8,7 @@ import hashlib
 import json
 import re
 import unicodedata
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal
@@ -25,12 +25,19 @@ from medre.core.contracts import (
 )
 from medre.core.contracts.delivery import DeferredHandoffFailed
 from medre.core.contracts.typing import TypingActivity, TypingUpdate
+from medre.core.events.attachments import AttachmentDescriptor
 from medre.core.events.canonical import CanonicalEvent
+from medre.core.ingress import (
+    AttachmentRuntimeSeam,
+    AttachmentTransferPermitTimeoutError,
+    InboundAttachmentContent,
+)
 from medre.core.ingress.types import DurableIngressDeferredError
 from medre.core.rendering.renderer import RenderingResult
+from msgspec.structs import replace as replace_event
 
 from .config import DiscordConfig, parse_channel
-from .events import delete_event, edit_event, message_event, reaction_event
+from .events import delete_event, edit_event, file_event, message_event, reaction_event
 from .profile import CAPABILITIES, VERSION
 
 if TYPE_CHECKING:
@@ -55,13 +62,19 @@ _SNOWFLAKE = re.compile(r"[1-9][0-9]{0,19}")
 _SNOWFLAKE_MAX = 2**64
 _REPLY_FLAGS = ("reply_must_exist", "mentions_reply")
 # Each payload is exactly one closed operation shape; the renderer emits one
-# of these sets and nothing else passes the shared gate.
+# of these sets and nothing else passes the shared gate. An attachment rides
+# the message-create operation: it may carry a caption alone, with the reply
+# trio, or neither — never a reaction or a mutation, which touch an existing
+# message in place.
 _PLAIN_KEYS = frozenset({"text"})
 _REPLY_KEYS = frozenset({"text", "reply", *_REPLY_FLAGS})
 _REACTION_KEYS = frozenset({"reaction", "reaction_target"})
 _EDIT_KEYS = frozenset({"text", "edit"})
 _DELETE_KEYS = frozenset({"delete"})
-_PAYLOAD_KEYS = _PLAIN_KEYS | _REPLY_KEYS | _REACTION_KEYS | _EDIT_KEYS | _DELETE_KEYS
+_FILE_KEYS = frozenset({"attachment"})
+_PAYLOAD_KEYS = (
+    _PLAIN_KEYS | _REPLY_KEYS | _REACTION_KEYS | _EDIT_KEYS | _DELETE_KEYS | _FILE_KEYS
+)
 _OPERATION_KEYS: dict[str, frozenset[str]] = {
     "reply": _REPLY_KEYS,
     "reaction": _REACTION_KEYS,
@@ -72,6 +85,86 @@ _OPERATION_KEYS: dict[str, frozenset[str]] = {
 # A reaction key travels verbatim as a Discord emoji token; anything
 # carrying layout bytes is not an emoji and never reaches the wire.
 _EMOJI_TOKEN_MAX_CHARS = 128
+
+
+_MEDIA_KIND_PREFIXES = (("image", "image"), ("audio", "audio"), ("video", "video"))
+
+
+def attachment_kind(mime_type: object) -> str:
+    """Map a Discord media type onto the canonical attachment kind.
+
+    Discord declares the media type on every attachment; a missing or
+    unrecognized type stays an opaque file instead of guessing a media
+    kind the bytes never claimed.
+    """
+    if isinstance(mime_type, str):
+        for prefix, kind in _MEDIA_KIND_PREFIXES:
+            if mime_type.startswith(prefix + "/"):
+                return kind
+    return "file"
+
+
+def declared_descriptor(attachment: "NativeAttachment") -> AttachmentDescriptor:
+    """Build the wire-declared descriptor for one native attachment."""
+    return AttachmentDescriptor(
+        kind=attachment_kind(attachment.mime_type),
+        filename=attachment.filename,
+        mime_type=attachment.mime_type,
+        size_bytes=attachment.size,
+        width=attachment.width,
+        height=attachment.height,
+        duration_ms=attachment.duration_ms,
+    )
+
+
+class NativeAttachment:
+    """One native message attachment before canonical decode.
+
+    ``read`` is a bounded byte source provided by the SDK boundary; the
+    adapter owns the transfer decision and never assumes the bytes exist
+    until the source returned them inside the configured budget.
+    """
+
+    __slots__ = (
+        "native_id",
+        "filename",
+        "mime_type",
+        "size",
+        "width",
+        "height",
+        "duration_ms",
+        "read",
+    )
+
+    def __init__(
+        self,
+        *,
+        native_id: str | None,
+        filename: str | None,
+        mime_type: str | None,
+        size: int | None,
+        width: int | None,
+        height: int | None,
+        duration_ms: int | None,
+        read: Callable[[], Awaitable[bytes]],
+    ) -> None:
+        self.native_id = native_id
+        self.filename = filename
+        self.mime_type = mime_type
+        self.size = size
+        self.width = width
+        self.height = height
+        self.duration_ms = duration_ms
+        self.read = read
+
+
+@dataclass(frozen=True, slots=True)
+class _InboundWork:
+    """One queued inbound decode: its event and its pending transfer."""
+
+    event: CanonicalEvent
+    attachment: NativeAttachment | None = None
+    descriptor: AttachmentDescriptor | None = None
 
 
 class _EditGate:
@@ -404,7 +497,7 @@ class DiscordAdapter(AdapterContract):
         self.ctx: AdapterContext | None = None
         self._session: DiscordSession | None = None
         self._ingress: asyncio.Task[None] | None = None
-        self._queue: asyncio.Queue[CanonicalEvent] = asyncio.Queue(INGRESS_CAPACITY)
+        self._queue: asyncio.Queue[_InboundWork] = asyncio.Queue(INGRESS_CAPACITY)
         self._accepting = False
         self._ingress_error = False
         self._dropped = 0
@@ -469,10 +562,31 @@ class DiscordAdapter(AdapterContract):
         author_id: str,
         author_name: str,
         reply_reference: tuple[str, str] | None = None,
+        attachments: tuple[NativeAttachment, ...] = (),
     ) -> None:
         if not self._accepting:
             return
-        event = message_event(
+        if not attachments:
+            event = message_event(
+                self.adapter_id,
+                channel=channel,
+                message_id=message_id,
+                text=text,
+                timestamp=timestamp,
+                guild_id=guild_id,
+                author_id=author_id,
+                author_name=author_name,
+                reply_reference=reply_reference,
+            )
+            self._admit(event)
+            return
+        # One message, one canonical event: the first native attachment is
+        # the primary one and the total count rides the native metadata
+        # namespace, so a multi-attachment message never silently pretends
+        # to carry one file.
+        primary = attachments[0]
+        descriptor = declared_descriptor(primary)
+        event = file_event(
             self.adapter_id,
             channel=channel,
             message_id=message_id,
@@ -481,17 +595,26 @@ class DiscordAdapter(AdapterContract):
             guild_id=guild_id,
             author_id=author_id,
             author_name=author_name,
+            attachment=descriptor.to_declared_payload(),
+            native_attachment_id=primary.native_id,
+            attachment_count=len(attachments),
             reply_reference=reply_reference,
         )
-        self._admit(event)
+        self._admit(event, attachment=primary, descriptor=descriptor)
 
-    def _admit(self, event: CanonicalEvent) -> None:
+    def _admit(
+        self,
+        event: CanonicalEvent,
+        *,
+        attachment: NativeAttachment | None = None,
+        descriptor: AttachmentDescriptor | None = None,
+    ) -> None:
         if not self._accepting:
             return
         if self._is_stale_event(event):
             return
         try:
-            self._queue.put_nowait(event)
+            self._queue.put_nowait(_InboundWork(event, attachment, descriptor))
         except asyncio.QueueFull:
             self._dropped += 1
 
@@ -729,9 +852,9 @@ class DiscordAdapter(AdapterContract):
 
     async def _consume(self, ctx: AdapterContext) -> None:
         while True:
-            event = await self._queue.get()
+            work = await self._queue.get()
             try:
-                await self._admit_with_backpressure(event)
+                await self._admit_with_backpressure(work)
             except asyncio.CancelledError:
                 self._dropped += 1
                 raise
@@ -747,12 +870,81 @@ class DiscordAdapter(AdapterContract):
             finally:
                 self._queue.task_done()
 
-    async def _admit_with_backpressure(self, event: CanonicalEvent) -> None:
+    async def _resolve_inbound_transfer(
+        self, work: _InboundWork
+    ) -> tuple[CanonicalEvent, InboundAttachmentContent | None]:
+        """Resolve one queued decode's attachment transfer under the seam.
+
+        The runtime seam owns the transfer budgets: no transfer starts while
+        the attachment policy is disabled, a declared size beyond the
+        per-attachment ceiling never leaves the wire readable, and a fetch
+        holds one bounded permit inside the configured transfer deadline.
+        A transfer that did not complete admits the descriptor-only event
+        with the honest stable reason instead of guessing at bytes.
+        """
+        event, attachment, descriptor = work.event, work.attachment, work.descriptor
+        if attachment is None or descriptor is None:
+            return event, None
+        seam = self.ctx.attachments if self.ctx is not None else None
+        if seam is None or not seam.policy.enabled:
+            return self._descriptor_only(event, descriptor, "policy_disabled")
+        ceiling = seam.policy.max_attachment_bytes
+        if attachment.size is not None and attachment.size > ceiling:
+            # The declared size refuses before the wire: an attachment that
+            # announces itself beyond the ceiling is never downloaded.
+            return self._descriptor_only(event, descriptor, "oversized")
+        data = await self._bounded_read(seam, attachment)
+        if data is None:
+            return self._descriptor_only(event, descriptor, "fetch_exhausted")
+        if len(data) > ceiling:
+            # The measured length is the authority a lying declared size can
+            # never override; the bytes are dropped, never stored.
+            return self._descriptor_only(event, descriptor, "oversized")
+        return event, InboundAttachmentContent(data=data, declared_size=attachment.size)
+
+    def _descriptor_only(
+        self,
+        event: CanonicalEvent,
+        descriptor: AttachmentDescriptor,
+        reason: str,
+    ) -> tuple[CanonicalEvent, None]:
+        ctx = self.ctx
+        if ctx is not None:
+            ctx.logger.warning(
+                "Discord attachment admitted descriptor-only (%s)", reason
+            )
+        unavailable = descriptor.with_unavailable(reason).to_payload()
+        resolved = replace_event(
+            event, payload={**event.payload, "attachment": unavailable}
+        )
+        return resolved, None
+
+    async def _bounded_read(
+        self, seam: AttachmentRuntimeSeam, attachment: NativeAttachment
+    ) -> bytes | None:
+        """Read the native attachment's bytes inside the seam's budgets.
+
+        SDK and CDN failures are sanitized into a bounded-transfer outcome;
+        they never propagate with exception text into the canonical stream.
+        """
+        try:
+            async with seam.permits.acquire():
+                async with asyncio.timeout(seam.policy.transfer_timeout_seconds):
+                    return await attachment.read()
+        except AttachmentTransferPermitTimeoutError:
+            return None
+        except TimeoutError:
+            return None
+        except Exception:
+            return None
+
+    async def _admit_with_backpressure(self, work: _InboundWork) -> None:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + INGRESS_RETRY_BUDGET
+        event, carried = await self._resolve_inbound_transfer(work)
         while True:
             try:
-                await self.admit_inbound(event, "live")
+                await self.admit_inbound(event, "live", attachment=carried)
                 return
             except DurableIngressDeferredError:
                 remaining = deadline - loop.time()

@@ -10,7 +10,7 @@ from aiohttp import ClientConnectionError
 from hikari.messages import MessageReferenceType
 from medre.core.contracts import AdapterPermanentError, AdapterSendError
 
-from .adapter import custom_emoji_parts
+from .adapter import NativeAttachment, custom_emoji_parts
 from .config import DiscordConfig, parse_channel
 
 START_TIMEOUT = 20
@@ -93,7 +93,18 @@ class DiscordSession:
         self,
         config: DiscordConfig,
         on_message: Callable[
-            [str, str, str, datetime, str, str, str, tuple[str, str] | None], None
+            [
+                str,
+                str,
+                str,
+                datetime,
+                str,
+                str,
+                str,
+                tuple[str, str] | None,
+                tuple[NativeAttachment, ...],
+            ],
+            None,
         ],
         logger: logging.Logger,
         on_typing: Callable[[str, str, datetime], Awaitable[None]] | None = None,
@@ -153,25 +164,72 @@ class DiscordSession:
                 return str(referenced.channel_id), str(referenced.id)
             return None
 
+        def native_attachments(
+            message: hikari.Message,
+        ) -> tuple[NativeAttachment, ...]:
+            # Message Content intent gates attachment fields on guild
+            # messages; the relay requires that intent, so a message that
+            # arrives without its attachment list is indistinguishable from
+            # one that carries none.
+            attachments: list[NativeAttachment] = []
+            for item in message.attachments or ():
+                duration = item.duration
+                attachments.append(
+                    NativeAttachment(
+                        native_id=str(item.id),
+                        filename=(
+                            item.filename
+                            if isinstance(item.filename, str) and item.filename
+                            else None
+                        ),
+                        mime_type=(
+                            item.media_type
+                            if isinstance(item.media_type, str) and item.media_type
+                            else None
+                        ),
+                        size=(
+                            item.size
+                            if isinstance(item.size, int)
+                            and not isinstance(item.size, bool)
+                            else None
+                        ),
+                        width=item.width,
+                        height=item.height,
+                        duration_ms=(
+                            round(duration * 1000)
+                            if isinstance(duration, (int, float))
+                            and not isinstance(duration, bool)
+                            else None
+                        ),
+                        read=item.read,
+                    )
+                )
+            return tuple(attachments)
+
         async def on_create(event: hikari.GuildMessageCreateEvent) -> None:
             if (
                 not self._ready
                 or int(event.channel_id) not in self._channels
                 or event.is_bot
                 or event.is_webhook
-                or not event.content
             ):
                 return
-            member = event.message.member
+            message = event.message
+            attachments = native_attachments(message)
+            content = event.content
+            if not content and not attachments:
+                return
+            member = message.member
             on_message(
                 str(event.channel_id),
                 str(event.message_id),
-                event.content,
-                event.message.timestamp,
+                content or "",
+                message.timestamp,
                 str(event.guild_id),
                 str(event.author.id),
                 member.display_name if member else event.author.display_name,
                 reply_reference(event),
+                attachments,
             )
 
         async def on_typing_event(event: hikari.GuildTypingEvent) -> None:

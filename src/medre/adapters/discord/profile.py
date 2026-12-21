@@ -10,6 +10,7 @@ CAPABILITIES = AdapterCapabilities(
     reactions="native",
     edits="native",
     deletes="native",
+    attachments=True,
     direct_messages=False,
     max_text_chars=2_000,
     typing=True,
