@@ -354,7 +354,7 @@ wheels = [
 
 [[package]]
 name = "medre"
-version = "0.3.10"
+version = "0.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "msgspec" },
@@ -362,9 +362,9 @@ dependencies = [
     { name = "pyyaml" },
     { name = "termaid" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/08/a7/f150f4ebfadd88ab14875b4693266f3af29c2361d82450a4308848ca6970/medre-0.3.10.tar.gz", hash = "sha256:d89fccf4b1b47ccae9db72f6224223a06626841748198bac86effc144266da49", size = 3867130, upload-time = "2026-12-16T23:30:31.255Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/93/e4/6bc032bd11ba414ab68409861734f721855851847bee6cab157038b5514a/medre-0.4.0.tar.gz", hash = "sha256:5dfff18363f66abb6ddd7ddec388cfcb842c375e544cafdfd355c817ef4a769c", size = 3901333, upload-time = "2026-12-21T02:13:14.451Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/16/24/9fd98d3e395939f957aab5d96b85eec3be7fb052c853e96746966e95280e/medre-0.3.10-py3-none-any.whl", hash = "sha256:2d0b28537aec21a449e7414068d18d2b5531fca2c06a7880304f6a40a3ad66c0", size = 1362816, upload-time = "2026-12-16T23:30:29.581Z" },
+    { url = "https://files.pythonhosted.org/packages/36/8e/490c564b90296dad323369c1bf80d4b9ad8ad0c130d585de3829752f2890/medre-0.4.0-py3-none-any.whl", hash = "sha256:ffa08111d8cc41db08f52f2dbfadc5be1f56f4dcd9018f1c28036a7b2d8e082b", size = 1374595, upload-time = "2026-12-21T02:13:12.554Z" },
 ]
 
 [[package]]
