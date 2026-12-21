@@ -149,10 +149,11 @@ class FakeDiscordAdapter(AdapterContract):
         raise ValueError("the Discord fake supports text and file messages only")
 
     async def deliver(self, result: RenderingResult) -> AdapterHandoffResult:
-        if not self.ctx:
-            raise AdapterPermanentError("the Discord fake is stopped")
         # Share the real adapter's destination and payload gates so both
-        # refuse the same misrouted or malformed deliveries.
+        # refuse the same misrouted or malformed deliveries — ahead of the
+        # availability verdict, exactly like the real adapter, so a
+        # malformed payload keeps its permanent refusal even when the fake
+        # is stopped.
         validate_destination(result.target_channel, self.channel_allowlist)
         operation = validate_native_payload(result.payload)
         attachment_ref = result.payload.get("attachment")
@@ -166,6 +167,16 @@ class FakeDiscordAdapter(AdapterContract):
             validate_text_body(text)
         else:
             text = None
+        if self.ctx is None:
+            # A stopped fake mirrors the stopped real adapter's send
+            # contract: a send that never left is transient for every
+            # operation core may reschedule, and terminal for an edit — a
+            # retried older edit could overwrite a newer edit already
+            # applied to the target.
+            raise AdapterSendError(
+                "the Discord fake is stopped",
+                transient=operation is None or operation.kind != "edit",
+            )
         # A native reaction, edit, or delete leaves its target in place and
         # mints no new native message identity; text-bearing sends — with or
         # without an attachment — mint fresh ids that round-trip as targets.
