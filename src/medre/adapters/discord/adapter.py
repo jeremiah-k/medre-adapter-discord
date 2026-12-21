@@ -11,7 +11,7 @@ import unicodedata
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, TypeVar
 
 from medre.core.contracts import (
     AdapterContext,
@@ -502,29 +502,51 @@ def send_nonce(
     return hashlib.sha256(identity.encode()).hexdigest()[:25]
 
 
-async def load_retained_attachment(
+_T = TypeVar("_T")
+
+
+async def deliver_retained_attachment(
     ctx: AdapterContext | None,
     event_id: str,
     content_ref: str,
-) -> bytes:
-    """Load retained attachment bytes for outbound delivery through the seam.
+    send: Callable[[bytes], Awaitable[_T]],
+) -> _T:
+    """Deliver retained attachment bytes through the runtime seam.
 
     The runtime seam owns the transfer budgets: one bounded permit bounds
     concurrency across the whole runtime and the configured transfer
-    deadline bounds the load. Refusals are permanent when the content can
-    never come back (policy disabled, association missing, blob gone,
+    deadline bounds the load and the send together — the upload counts
+    against the same budget as its fetch, and ``send`` runs inside that
+    span as the only wire step. Refusals are permanent when the content
+    can never come back (policy disabled, association missing, blob gone,
     integrity failed) and transient when the transfer only ran out of
-    budget (permits, deadline). Shared by the real adapter and the fake.
+    budget before the wire (permits, a deadline that expired during the
+    load). A deadline that expired after ``send`` was entered may have put
+    the multipart request on the wire, so it classifies as permanent
+    acceptance-unknown — replaying would post a second message, because
+    the nonce is advisory — while one that expired before it stays
+    transient. Shared by the real adapter and the fake.
     """
     seam = ctx.attachments if ctx is not None else None
     if seam is None or not seam.policy.enabled:
         raise AdapterPermanentError(
             "Discord attachment delivery requires the runtime attachment policy to be enabled"
         )
+    entered_send = False
+
+    async def send_once(data: bytes) -> _T:
+        nonlocal entered_send
+        # Set only once the call may have put the request on the wire — the
+        # same post-wire distinction the cancellation arm of the real send
+        # draws with its submitted flag.
+        entered_send = True
+        return await send(data)
+
     try:
         async with seam.permits.acquire():
             async with asyncio.timeout(seam.policy.transfer_timeout_seconds):
                 stored = await seam.content.load_for_event(event_id, content_ref)
+                return await send_once(stored.data)
     except AttachmentContentUnavailableError as exc:
         raise AdapterPermanentError(
             f"Discord attachment content is unavailable: {exc.reason}"
@@ -534,10 +556,14 @@ async def load_retained_attachment(
             "Discord attachment transfer could not acquire a permit"
         ) from None
     except TimeoutError:
+        if entered_send:
+            raise AdapterPermanentError(
+                "Discord attachment upload acceptance is unknown after the"
+                " configured transfer deadline; inspect the channel before replay"
+            ) from None
         raise AdapterSendError(
             "Discord attachment transfer exceeded the configured deadline"
         ) from None
-    return stored.data
 
 
 def validate_retained_attachment(value: object) -> str:
@@ -1152,32 +1178,41 @@ class DiscordAdapter(AdapterContract):
                     )
                 else:
                     # The retained bytes travel through the runtime seam's
-                    # budgets before the request leaves: one bounded permit,
-                    # the configured transfer deadline, and core's integrity
-                    # verification stand between the event and the wire.
+                    # budgets before and while the request is on the wire:
+                    # one bounded permit and the configured transfer deadline
+                    # cover the load and the upload together, and core's
+                    # integrity verification stands between the event and
+                    # the wire. The session binds locally so the upload uses
+                    # exactly the availability this call observed.
                     descriptor = attachment_descriptor_from_event_payload(
                         result.payload
                     )
-                    data = await load_retained_attachment(
-                        self.ctx, result.event_id, descriptor.content_ref or ""
-                    )
-                    submitted = True
-                    native_id = await self._session.send(
+                    session = self._session
+                    nonce = send_nonce(
+                        result,
                         channel,
                         text or "",
-                        send_nonce(
-                            result,
+                        reply_target,
+                        descriptor.content_ref,
+                    )
+
+                    async def upload(data: bytes) -> str:
+                        nonlocal submitted
+                        submitted = True
+                        return await session.send(
                             channel,
                             text or "",
-                            reply_target,
-                            descriptor.content_ref,
-                        ),
-                        reply=reply_target,
-                        attachment=(
-                            data,
-                            descriptor.filename or "attachment",
-                            descriptor.mime_type,
-                        ),
+                            nonce,
+                            reply=reply_target,
+                            attachment=(
+                                data,
+                                descriptor.filename or "attachment",
+                                descriptor.mime_type,
+                            ),
+                        )
+
+                    native_id = await deliver_retained_attachment(
+                        self.ctx, result.event_id, descriptor.content_ref or "", upload
                     )
             elif operation.kind == "edit":
                 # An edit replaces the target in place and mints no new

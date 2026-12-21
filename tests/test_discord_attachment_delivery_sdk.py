@@ -2,10 +2,11 @@
 
 A rendered attachment payload carries exactly one retained descriptor;
 delivery loads the retained bytes for the event through the runtime
-attachment seam — permit-gated and deadline-bounded — and uploads them
-with the caption as one Discord message. Retained content without an
-enabled attachment policy, content that is missing or fails integrity,
-and unbounded captions all refuse before any request leaves.
+attachment seam — one transfer permit and one policy deadline spanning
+the load and the multipart upload — and uploads them with the caption
+as one Discord message. Retained content without an enabled attachment
+policy, content that is missing or fails integrity, and unbounded
+captions all refuse before any request leaves.
 """
 
 from __future__ import annotations
@@ -242,6 +243,34 @@ async def test_deliver_bounds_the_attachment_caption(gateway):
         await adapter.stop()
 
 
+async def test_deliver_holds_one_transfer_permit_across_load_and_upload(gateway):
+    seam = attachment_seam({hello_ref(): b"hello"}, max_concurrent=1)
+    held: dict[str, int] = {}
+    original_load = seam.content.load_for_event
+    original_create = gateway.rest.create_message
+
+    async def load_for_event(event_id, content_ref):
+        held["during_load"] = seam.permits._semaphore._value
+        return await original_load(event_id, content_ref)
+
+    async def create_message(*args, **kwargs):
+        held["during_upload"] = seam.permits._semaphore._value
+        return await original_create(*args, **kwargs)
+
+    seam.content.load_for_event = load_for_event
+    gateway.rest.create_message = AsyncMock(side_effect=create_message)
+    adapter = await started_adapter(context(attachments=seam))
+    try:
+        await adapter.deliver(result({"text": "", "attachment": hello_descriptor()}))
+        # The permit stays held from the load through the multipart upload
+        # and is released on the only exit path afterwards.
+        assert held["during_load"] == 0
+        assert held["during_upload"] == 0
+        assert seam.permits._semaphore._value == 1
+    finally:
+        await adapter.stop()
+
+
 async def test_deliver_refuses_a_busy_transfer_gate(gateway):
     seam = attachment_seam({hello_ref(): b"hello"}, max_concurrent=1)
     adapter = await started_adapter(context(attachments=seam))
@@ -249,10 +278,61 @@ async def test_deliver_refuses_a_busy_transfer_gate(gateway):
         async with seam.permits.acquire():
             from medre.core.contracts import AdapterSendError
 
-            with pytest.raises(AdapterSendError, match="permit"):
+            with pytest.raises(AdapterSendError, match="permit") as refused:
                 await adapter.deliver(
                     result({"text": "", "attachment": hello_descriptor()})
                 )
+            assert refused.value.transient is True
         assert gateway.rest.create_message.await_count == 0
+    finally:
+        await adapter.stop()
+
+
+async def test_deliver_maps_a_deadline_cut_before_the_upload_transient(gateway):
+    # The policy deadline expiring during the load never reached the wire:
+    # the transfer only ran out of budget, so core may retry it.
+    seam = attachment_seam({hello_ref(): b"hello"}, transfer_timeout_seconds=0.1)
+    stalled = seam.content.load_for_event
+
+    async def slow_load(event_id, content_ref):
+        await asyncio.sleep(1)
+        return await stalled(event_id, content_ref)
+
+    seam.content.load_for_event = slow_load
+    adapter = await started_adapter(context(attachments=seam))
+    try:
+        from medre.core.contracts import AdapterSendError
+
+        with pytest.raises(AdapterSendError, match="deadline") as cut:
+            await adapter.deliver(
+                result({"text": "", "attachment": hello_descriptor()})
+            )
+        assert cut.value.transient is True
+        assert gateway.rest.create_message.await_count == 0
+    finally:
+        await adapter.stop()
+
+
+async def test_deliver_maps_a_deadline_cut_mid_upload_to_acceptance_unknown(gateway):
+    # The policy deadline expiring while the multipart request is on the
+    # wire cannot tell whether Discord accepted the message — replaying
+    # would post a second one — so the outcome is a permanent
+    # acceptance-unknown verdict that stops core's retry.
+    seam = attachment_seam({hello_ref(): b"hello"}, transfer_timeout_seconds=0.1)
+    original_create = gateway.rest.create_message
+
+    async def slow_create(*args, **kwargs):
+        await asyncio.sleep(1)
+        return await original_create(*args, **kwargs)
+
+    gateway.rest.create_message = AsyncMock(side_effect=slow_create)
+    adapter = await started_adapter(context(attachments=seam))
+    try:
+        with pytest.raises(AdapterPermanentError, match="inspect") as cut:
+            await adapter.deliver(
+                result({"text": "", "attachment": hello_descriptor()})
+            )
+        assert cut.value.transient is False
+        assert gateway.rest.create_message.await_count == 1
     finally:
         await adapter.stop()

@@ -20,7 +20,7 @@ from medre.core.rendering.renderer import RenderingResult
 
 from .adapter import (
     attachment_descriptor_from_event_payload,
-    load_retained_attachment,
+    deliver_retained_attachment,
     validate_attachment_caption,
     validate_destination,
     validate_native_payload,
@@ -164,15 +164,18 @@ class FakeDiscordAdapter(AdapterContract):
         if operation is None or operation.kind == "reply":
             if attachment_ref is not None:
                 descriptor = attachment_descriptor_from_event_payload(result.payload)
-                data = await load_retained_attachment(
-                    self.ctx, result.event_id, descriptor.content_ref or ""
-                )
-                self.delivered_attachments.append(
-                    {
-                        "content_ref": descriptor.content_ref,
-                        "data": data,
-                        "filename": descriptor.filename,
-                    }
+
+                async def record(data: bytes) -> None:
+                    self.delivered_attachments.append(
+                        {
+                            "content_ref": descriptor.content_ref,
+                            "data": data,
+                            "filename": descriptor.filename,
+                        }
+                    )
+
+                await deliver_retained_attachment(
+                    self.ctx, result.event_id, descriptor.content_ref or "", record
                 )
             native_id = _next_native_id(self.adapter_id)
         else:
