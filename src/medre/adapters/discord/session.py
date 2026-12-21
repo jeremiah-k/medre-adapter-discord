@@ -568,13 +568,21 @@ class DiscordSession:
         return True
 
     async def send(
-        self, channel: int, text: str, nonce: str, *, reply: str | None = None
+        self,
+        channel: int,
+        text: str,
+        nonce: str,
+        *,
+        reply: str | None = None,
+        attachment: tuple[bytes, str, str | None] | None = None,
     ) -> str:
         if not self._ready or not self.connected:
             raise AdapterSendError("Discord Gateway is disconnected")
         try:
             async with asyncio.timeout(SEND_TIMEOUT):
-                message = await self._create_message(channel, text, nonce, reply)
+                message = await self._create_message(
+                    channel, text, nonce, reply, attachment
+                )
         except AdapterSendError:
             raise
         except Exception:
@@ -588,7 +596,12 @@ class DiscordSession:
         return str(message.id)
 
     async def _create_message(
-        self, channel: int, text: str, nonce: str, reply: str | None = None
+        self,
+        channel: int,
+        text: str,
+        nonce: str,
+        reply: str | None = None,
+        attachment: tuple[bytes, str, str | None] | None = None,
     ) -> hikari.Message:
         for retry in (False, True):
             try:
@@ -599,6 +612,14 @@ class DiscordSession:
                     "role_mentions": False,
                     "nonce": nonce,
                 }
+                if attachment is not None:
+                    # Raw retained bytes upload as one multipart file whose
+                    # name and media type come from the canonical descriptor,
+                    # never from a regenerated or source-URL-derived name.
+                    data, filename, mimetype = attachment
+                    kwargs["attachment"] = hikari.files.Bytes(
+                        data, filename, mimetype=mimetype
+                    )
                 if reply is not None:
                     # A vanished target degrades to a plain message instead of
                     # failing the send.

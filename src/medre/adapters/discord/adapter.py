@@ -25,9 +25,14 @@ from medre.core.contracts import (
 )
 from medre.core.contracts.delivery import DeferredHandoffFailed
 from medre.core.contracts.typing import TypingActivity, TypingUpdate
-from medre.core.events.attachments import AttachmentDescriptor
+from medre.core.events.attachments import (
+    AttachmentDescriptor,
+    AttachmentDescriptorError,
+    attachment_descriptor_from_event_payload,
+)
 from medre.core.events.canonical import CanonicalEvent
 from medre.core.ingress import (
+    AttachmentContentUnavailableError,
     AttachmentRuntimeSeam,
     AttachmentTransferPermitTimeoutError,
     InboundAttachmentContent,
@@ -367,6 +372,8 @@ def validate_native_payload(payload: dict[str, object]) -> NativeOperation | Non
         raise AdapterPermanentError(
             f"Discord payload carries unexpected keys: {', '.join(sorted(foreign))}"
         )
+    if "attachment" in payload:
+        validate_retained_attachment(payload["attachment"])
     operations = [
         key for key in ("reply", "reaction", "edit", "delete") if key in payload
     ]
@@ -380,7 +387,7 @@ def validate_native_payload(payload: dict[str, object]) -> NativeOperation | Non
         if value is not None and not isinstance(value, bool):
             raise AdapterPermanentError(f"Discord {flag} must be a boolean")
     if not operations:
-        extra = payload.keys() - _PLAIN_KEYS
+        extra = payload.keys() - _PLAIN_KEYS - _FILE_KEYS
         if extra:
             if extra <= set(_REPLY_FLAGS):
                 raise AdapterPermanentError(
@@ -396,14 +403,23 @@ def validate_native_payload(payload: dict[str, object]) -> NativeOperation | Non
             "Discord payload carries one native operation, not several"
         )
     operation = operations[0]
-    extra = payload.keys() - _OPERATION_KEYS[operation]
+    allowed = _OPERATION_KEYS[operation]
+    if operation == "reply" and "attachment" in payload:
+        allowed = allowed | _FILE_KEYS
+    extra = payload.keys() - allowed
     if extra:
         raise AdapterPermanentError(
             f"Discord {operation} payload carries unexpected keys: "
             + ", ".join(sorted(extra))
         )
     if operation == "reply":
-        if payload.keys() != _REPLY_KEYS or not isinstance(reply, str):
+        if "attachment" in payload:
+            required = {"reply", *_REPLY_FLAGS}
+            if not required <= payload.keys() or not isinstance(reply, str):
+                raise AdapterPermanentError(
+                    "Discord reply payload requires reply, reply_must_exist, and mentions_reply"
+                )
+        elif payload.keys() != _REPLY_KEYS or not isinstance(reply, str):
             raise AdapterPermanentError(
                 "Discord reply payload requires reply, reply_must_exist, and mentions_reply"
             )
@@ -466,6 +482,7 @@ def send_nonce(
     channel: int,
     text: str,
     reply_target: str | None,
+    attachment_ref: str | None = None,
 ) -> str:
     # A planned send keeps its identity across attempts. Scope the nonce to the
     # exact rendered content and its resolved reply target as well so a changed
@@ -478,10 +495,86 @@ def send_nonce(
             result.delivery_plan_id,
             text,
             reply_target,
+            attachment_ref,
         ],
         separators=(",", ":"),
     )
     return hashlib.sha256(identity.encode()).hexdigest()[:25]
+
+
+async def load_retained_attachment(
+    ctx: AdapterContext | None,
+    event_id: str,
+    content_ref: str,
+) -> bytes:
+    """Load retained attachment bytes for outbound delivery through the seam.
+
+    The runtime seam owns the transfer budgets: one bounded permit bounds
+    concurrency across the whole runtime and the configured transfer
+    deadline bounds the load. Refusals are permanent when the content can
+    never come back (policy disabled, association missing, blob gone,
+    integrity failed) and transient when the transfer only ran out of
+    budget (permits, deadline). Shared by the real adapter and the fake.
+    """
+    seam = ctx.attachments if ctx is not None else None
+    if seam is None or not seam.policy.enabled:
+        raise AdapterPermanentError(
+            "Discord attachment delivery requires the runtime attachment policy to be enabled"
+        )
+    try:
+        async with seam.permits.acquire():
+            async with asyncio.timeout(seam.policy.transfer_timeout_seconds):
+                stored = await seam.content.load_for_event(event_id, content_ref)
+    except AttachmentContentUnavailableError as exc:
+        raise AdapterPermanentError(
+            f"Discord attachment content is unavailable: {exc.reason}"
+        ) from None
+    except AttachmentTransferPermitTimeoutError:
+        raise AdapterSendError(
+            "Discord attachment transfer could not acquire a permit"
+        ) from None
+    except TimeoutError:
+        raise AdapterSendError(
+            "Discord attachment transfer exceeded the configured deadline"
+        ) from None
+    return stored.data
+
+
+def validate_retained_attachment(value: object) -> str:
+    """Validate one rendered attachment descriptor; return its content ref.
+
+    A rendered attachment payload may only ask for durable retained bytes:
+    a malformed descriptor, an unavailable state, or a content reference
+    outside the canonical form is a renderer defect the delivery gate
+    refuses permanently. Shared by the real adapter and the offline fake.
+    """
+    try:
+        descriptor = AttachmentDescriptor.from_payload(value)
+    except AttachmentDescriptorError as exc:
+        raise AdapterPermanentError(
+            f"Discord attachment payload is malformed: {exc}"
+        ) from None
+    if not descriptor.retained or descriptor.content_ref is None:
+        raise AdapterPermanentError(
+            "Discord attachment payload must reference retained content"
+        )
+    return descriptor.content_ref
+
+
+def validate_attachment_caption(text: object) -> None:
+    """Validate the optional caption on a delivered attachment payload.
+
+    An attachment send may carry no caption at all; a caption that exists
+    obeys the same character bound as a text message. Shared by the real
+    adapter and the offline fake.
+    """
+    limit = CAPABILITIES.max_text_chars
+    if text is None:
+        return
+    if not isinstance(text, str) or (limit and len(text) > limit):
+        raise AdapterPermanentError(
+            "Discord attachment caption must be text of at most 2000 characters"
+        )
 
 
 class DiscordAdapter(AdapterContract):
@@ -1016,8 +1109,14 @@ class DiscordAdapter(AdapterContract):
         validate_destination(result.target_channel, self._config.channel_allowlist)
         channel = parse_channel(result.target_channel)
         operation = validate_native_payload(result.payload)
+        attachment_ref = result.payload.get("attachment")
         text = result.payload.get("text")
-        if operation is None or operation.kind in ("reply", "edit"):
+        if operation is None or operation.kind == "reply":
+            if attachment_ref is not None:
+                validate_attachment_caption(text)
+            else:
+                validate_text_body(text)
+        elif operation.kind == "edit":
             validate_text_body(text)
         else:
             text = None
@@ -1043,13 +1142,43 @@ class DiscordAdapter(AdapterContract):
         try:
             if operation is None or operation.kind == "reply":
                 reply_target = operation.target if operation is not None else None
-                submitted = True
-                native_id = await self._session.send(
-                    channel,
-                    text,
-                    send_nonce(result, channel, text, reply_target),
-                    reply=reply_target,
-                )
+                if attachment_ref is None:
+                    submitted = True
+                    native_id = await self._session.send(
+                        channel,
+                        text,
+                        send_nonce(result, channel, text, reply_target),
+                        reply=reply_target,
+                    )
+                else:
+                    # The retained bytes travel through the runtime seam's
+                    # budgets before the request leaves: one bounded permit,
+                    # the configured transfer deadline, and core's integrity
+                    # verification stand between the event and the wire.
+                    descriptor = attachment_descriptor_from_event_payload(
+                        result.payload
+                    )
+                    data = await load_retained_attachment(
+                        self.ctx, result.event_id, descriptor.content_ref or ""
+                    )
+                    submitted = True
+                    native_id = await self._session.send(
+                        channel,
+                        text or "",
+                        send_nonce(
+                            result,
+                            channel,
+                            text or "",
+                            reply_target,
+                            descriptor.content_ref,
+                        ),
+                        reply=reply_target,
+                        attachment=(
+                            data,
+                            descriptor.filename or "attachment",
+                            descriptor.mime_type,
+                        ),
+                    )
             elif operation.kind == "edit":
                 # An edit replaces the target in place and mints no new
                 # native message identity of its own. Same-target edits

@@ -71,6 +71,7 @@ from typing import TYPE_CHECKING, Any, Mapping, cast
 
 from medre.adapters.metadata import project_source_fields
 from medre.core.events import CanonicalEvent, EventKind, EventRelation
+from medre.core.events.attachments import attachment_descriptor_from_event_payload
 from medre.core.rendering.attribution import (
     TRUNCATABLE_RELAY_LABELS,
     format_checked_relay_prefix,
@@ -151,7 +152,10 @@ class DiscordRenderer:
         return (
             ctx.target_platform == self._PLATFORM
             and ctx.target_adapter in self._configs
-            and _TEXT_RENDERER.can_render(event, ctx)
+            and (
+                event.event_kind == EventKind.MESSAGE_FILE
+                or _TEXT_RENDERER.can_render(event, ctx)
+            )
         )
 
     async def render(
@@ -171,6 +175,19 @@ class DiscordRenderer:
             ) from None
 
         is_fallback = ctx.delivery_strategy == "fallback_text"
+
+        # A ``message.file`` event renders natively only when its primary
+        # descriptor references durable retained content under direct
+        # delivery; a descriptor-only state, the fallback strategy, and a
+        # policy that never retained the bytes all keep the readable prose
+        # form — content is never fabricated.
+        file_descriptor = None
+        native_attachment = False
+        if event.event_kind == EventKind.MESSAGE_FILE:
+            file_descriptor = attachment_descriptor_from_event_payload(event.payload)
+            if file_descriptor is None:
+                raise ValueError("Discord file event carries no attachment descriptor")
+            native_attachment = file_descriptor.retained and not is_fallback
 
         # A bound edit replaces the target message's body natively; a bound
         # delete removes it. Mutations render natively only when the event
@@ -274,6 +291,16 @@ class DiscordRenderer:
             text = compose_relation_text(event, body, represented=represented)
         else:
             text = extract_event_text(event)
+        if file_descriptor is not None and not native_attachment:
+            # The unavailable state describes the attachment honestly: the
+            # source-declared name in a bounded prose marker, with the
+            # caption kept as the readable content.
+            marker = (
+                f"[file] {file_descriptor.filename}"
+                if file_descriptor.filename
+                else "[file]"
+            )
+            text = f"{marker}: {text}" if text.strip() else marker
         # A native edit replaces the target's body, so every relation's
         # inline context — reply prose, thread prose, reaction prose — is
         # prose inside the replacement payload: the body reserves the
@@ -384,6 +411,8 @@ class DiscordRenderer:
             content["delete"] = native_delete[1]
         else:
             content["text"] = text
+            if native_attachment and file_descriptor is not None:
+                content["attachment"] = file_descriptor.to_payload()
         if native_edit is not None:
             content["edit"] = native_edit[1]
         if native_reply_id is not None:
