@@ -8,10 +8,10 @@ import hashlib
 import json
 import re
 import unicodedata
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from medre.core.contracts import (
     AdapterContext,
@@ -25,12 +25,24 @@ from medre.core.contracts import (
 )
 from medre.core.contracts.delivery import DeferredHandoffFailed
 from medre.core.contracts.typing import TypingActivity, TypingUpdate
+from medre.core.events.attachments import (
+    AttachmentDescriptor,
+    AttachmentDescriptorError,
+    attachment_descriptor_from_event_payload,
+)
 from medre.core.events.canonical import CanonicalEvent
+from medre.core.ingress import (
+    AttachmentContentUnavailableError,
+    AttachmentRuntimeSeam,
+    AttachmentTransferPermitTimeoutError,
+    InboundAttachmentContent,
+)
 from medre.core.ingress.types import DurableIngressDeferredError
 from medre.core.rendering.renderer import RenderingResult
+from msgspec.structs import replace as replace_event
 
 from .config import DiscordConfig, parse_channel
-from .events import delete_event, edit_event, message_event, reaction_event
+from .events import delete_event, edit_event, file_event, message_event, reaction_event
 from .profile import CAPABILITIES, VERSION
 
 if TYPE_CHECKING:
@@ -55,13 +67,19 @@ _SNOWFLAKE = re.compile(r"[1-9][0-9]{0,19}")
 _SNOWFLAKE_MAX = 2**64
 _REPLY_FLAGS = ("reply_must_exist", "mentions_reply")
 # Each payload is exactly one closed operation shape; the renderer emits one
-# of these sets and nothing else passes the shared gate.
+# of these sets and nothing else passes the shared gate. An attachment rides
+# the message-create operation: it may carry a caption alone, with the reply
+# trio, or neither — never a reaction or a mutation, which touch an existing
+# message in place.
 _PLAIN_KEYS = frozenset({"text"})
 _REPLY_KEYS = frozenset({"text", "reply", *_REPLY_FLAGS})
 _REACTION_KEYS = frozenset({"reaction", "reaction_target"})
 _EDIT_KEYS = frozenset({"text", "edit"})
 _DELETE_KEYS = frozenset({"delete"})
-_PAYLOAD_KEYS = _PLAIN_KEYS | _REPLY_KEYS | _REACTION_KEYS | _EDIT_KEYS | _DELETE_KEYS
+_FILE_KEYS = frozenset({"attachment"})
+_PAYLOAD_KEYS = (
+    _PLAIN_KEYS | _REPLY_KEYS | _REACTION_KEYS | _EDIT_KEYS | _DELETE_KEYS | _FILE_KEYS
+)
 _OPERATION_KEYS: dict[str, frozenset[str]] = {
     "reply": _REPLY_KEYS,
     "reaction": _REACTION_KEYS,
@@ -72,6 +90,99 @@ _OPERATION_KEYS: dict[str, frozenset[str]] = {
 # A reaction key travels verbatim as a Discord emoji token; anything
 # carrying layout bytes is not an emoji and never reaches the wire.
 _EMOJI_TOKEN_MAX_CHARS = 128
+
+
+_MEDIA_KIND_PREFIXES = (("image", "image"), ("audio", "audio"), ("video", "video"))
+
+
+def attachment_kind(mime_type: object) -> str:
+    """Map a Discord media type onto the canonical attachment kind.
+
+    Discord declares the media type on every attachment; a missing or
+    unrecognized type stays an opaque file instead of guessing a media
+    kind the bytes never claimed.
+    """
+    if isinstance(mime_type, str):
+        for prefix, kind in _MEDIA_KIND_PREFIXES:
+            if mime_type.startswith(prefix + "/"):
+                return kind
+    return "file"
+
+
+class AttachmentFetchRefused(Exception):
+    """One bounded attachment transfer refused with a canonical reason.
+
+    The canonical reason doubles as the descriptor-only ``unavailable_reason``
+    the inbound admission records; the adapter maps it, never the underlying
+    SDK or CDN exception text.
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def declared_descriptor(attachment: "NativeAttachment") -> AttachmentDescriptor:
+    """Build the wire-declared descriptor for one native attachment."""
+    return AttachmentDescriptor(
+        kind=attachment_kind(attachment.mime_type),
+        filename=attachment.filename,
+        mime_type=attachment.mime_type,
+        size_bytes=attachment.size,
+        width=attachment.width,
+        height=attachment.height,
+        duration_ms=attachment.duration_ms,
+    )
+
+
+class NativeAttachment:
+    """One native message attachment before canonical decode.
+
+    ``chunks`` is a bounded byte source provided by the SDK boundary; the
+    adapter owns the transfer decision and never assumes the bytes exist
+    until the source returned them inside the configured budget.
+    """
+
+    __slots__ = (
+        "native_id",
+        "filename",
+        "mime_type",
+        "size",
+        "width",
+        "height",
+        "duration_ms",
+        "chunks",
+    )
+
+    def __init__(
+        self,
+        *,
+        native_id: str | None,
+        filename: str | None,
+        mime_type: str | None,
+        size: int | None,
+        width: int | None,
+        height: int | None,
+        duration_ms: int | None,
+        chunks: Callable[[], AsyncIterator[bytes]],
+    ) -> None:
+        self.native_id = native_id
+        self.filename = filename
+        self.mime_type = mime_type
+        self.size = size
+        self.width = width
+        self.height = height
+        self.duration_ms = duration_ms
+        self.chunks = chunks
+
+
+@dataclass(frozen=True, slots=True)
+class _InboundWork:
+    """One queued inbound decode: its event and its pending transfer."""
+
+    event: CanonicalEvent
+    attachment: NativeAttachment | None = None
+    descriptor: AttachmentDescriptor | None = None
 
 
 class _EditGate:
@@ -274,6 +385,8 @@ def validate_native_payload(payload: dict[str, object]) -> NativeOperation | Non
         raise AdapterPermanentError(
             f"Discord payload carries unexpected keys: {', '.join(sorted(foreign))}"
         )
+    if "attachment" in payload:
+        validate_retained_attachment(payload["attachment"])
     operations = [
         key for key in ("reply", "reaction", "edit", "delete") if key in payload
     ]
@@ -287,7 +400,7 @@ def validate_native_payload(payload: dict[str, object]) -> NativeOperation | Non
         if value is not None and not isinstance(value, bool):
             raise AdapterPermanentError(f"Discord {flag} must be a boolean")
     if not operations:
-        extra = payload.keys() - _PLAIN_KEYS
+        extra = payload.keys() - _PLAIN_KEYS - _FILE_KEYS
         if extra:
             if extra <= set(_REPLY_FLAGS):
                 raise AdapterPermanentError(
@@ -303,14 +416,23 @@ def validate_native_payload(payload: dict[str, object]) -> NativeOperation | Non
             "Discord payload carries one native operation, not several"
         )
     operation = operations[0]
-    extra = payload.keys() - _OPERATION_KEYS[operation]
+    allowed = _OPERATION_KEYS[operation]
+    if operation == "reply" and "attachment" in payload:
+        allowed = allowed | _FILE_KEYS
+    extra = payload.keys() - allowed
     if extra:
         raise AdapterPermanentError(
             f"Discord {operation} payload carries unexpected keys: "
             + ", ".join(sorted(extra))
         )
     if operation == "reply":
-        if payload.keys() != _REPLY_KEYS or not isinstance(reply, str):
+        if "attachment" in payload:
+            required = {"reply", *_REPLY_FLAGS}
+            if not required <= payload.keys() or not isinstance(reply, str):
+                raise AdapterPermanentError(
+                    "Discord reply payload requires reply, reply_must_exist, and mentions_reply"
+                )
+        elif payload.keys() != _REPLY_KEYS or not isinstance(reply, str):
             raise AdapterPermanentError(
                 "Discord reply payload requires reply, reply_must_exist, and mentions_reply"
             )
@@ -373,6 +495,7 @@ def send_nonce(
     channel: int,
     text: str,
     reply_target: str | None,
+    attachment_ref: str | None = None,
 ) -> str:
     # A planned send keeps its identity across attempts. Scope the nonce to the
     # exact rendered content and its resolved reply target as well so a changed
@@ -385,10 +508,177 @@ def send_nonce(
             result.delivery_plan_id,
             text,
             reply_target,
+            attachment_ref,
         ],
         separators=(",", ":"),
     )
     return hashlib.sha256(identity.encode()).hexdigest()[:25]
+
+
+async def _release_after_read(
+    read_task: asyncio.Future[Any],
+    permit_cm: contextlib.AbstractAsyncContextManager[None],
+) -> None:
+    """Release one transfer permit only after its stalled read stops.
+
+    The deadline or a cancellation cuts the waiter, not the worker: this
+    reaper keeps the permit held until the actual read finishes, so the
+    concurrency limit still counts the read that is still running and no
+    replacement read can start in its place.
+    """
+    try:
+        await read_task
+    except Exception:  # nosec B110 - the stalled result is discarded
+        pass
+    finally:
+        await permit_cm.__aexit__(None, None, None)
+
+
+# Reapers that keep a transfer permit held while a stalled blob read
+# drains past its deadline. Strong references only: asyncio keeps weak
+# ones and would drop a running task.
+_STALLED_READS: set[asyncio.Task[None]] = set()
+
+
+def _reap_after_read(read_task: asyncio.Future[Any], permit_cm: Any) -> None:
+    """Hand one held permit to a reaper until the actual read stops."""
+    reaper = asyncio.ensure_future(_release_after_read(read_task, permit_cm))
+    reaper.add_done_callback(_STALLED_READS.discard)
+    _STALLED_READS.add(reaper)
+
+
+_T = TypeVar("_T")
+
+
+async def deliver_retained_attachment(
+    ctx: AdapterContext | None,
+    event_id: str,
+    content_ref: str,
+    send: Callable[[bytes], Awaitable[_T]],
+) -> _T:
+    """Deliver retained attachment bytes through the runtime seam.
+
+    The runtime seam owns the transfer budgets: one bounded permit bounds
+    concurrency across the whole runtime and the configured transfer
+    deadline bounds the load and the send together — the upload counts
+    against the same budget as its fetch, and ``send`` runs inside that
+    span as the only wire step. Refusals are permanent when the content
+    can never come back (policy disabled, association missing, blob gone,
+    integrity failed, a measured length beyond the current per-attachment
+    ceiling) and transient when the transfer only ran out of budget before
+    the wire (permits, a deadline that expired during the load). The load
+    is re-checked against the current cap because the content access
+    verifies association and integrity, never the limit: retained content
+    admitted under a larger cap can outlive a reduced one, and the
+    descriptor's declared size is not the authority. A deadline that
+    expired after ``send`` was entered may have put the multipart request
+    on the wire, so it classifies as permanent acceptance-unknown —
+    replaying would post a second message, because the nonce is advisory —
+    while one that expired before it stays transient. Shared by the real
+    adapter and the fake.
+    """
+    seam = ctx.attachments if ctx is not None else None
+    if seam is None or not seam.policy.enabled:
+        raise AdapterPermanentError(
+            "Discord attachment delivery requires the runtime attachment policy to be enabled"
+        )
+    entered_send = False
+
+    async def send_once(data: bytes) -> _T:
+        nonlocal entered_send
+        # Set only once the call may have put the request on the wire — the
+        # same post-wire distinction the cancellation arm of the real send
+        # draws with its submitted flag.
+        entered_send = True
+        return await send(data)
+
+    permit_cm = seam.permits.acquire()
+    held = False
+    try:
+        await permit_cm.__aenter__()
+        held = True
+        load_task = asyncio.ensure_future(
+            seam.content.load_for_event(event_id, content_ref)
+        )
+        async with asyncio.timeout(seam.policy.transfer_timeout_seconds):
+            try:
+                stored = await asyncio.shield(load_task)
+            except asyncio.CancelledError:
+                # The deadline or a shutdown cancellation cut the waiter,
+                # not the load: the worker keeps draining past this wait,
+                # so the permit must keep counting the stalled transfer —
+                # hand it to a reaper that releases only once the actual
+                # load stops.
+                held = False
+                _reap_after_read(load_task, permit_cm)
+                raise
+            # The measured length is the authority a descriptor can
+            # never override, and this refusal lands before the send:
+            # nothing reached the wire, so it is permanent, never
+            # acceptance-unknown.
+            if len(stored.data) > seam.policy.max_attachment_bytes:
+                raise AdapterPermanentError(
+                    "Discord attachment content exceeds the configured"
+                    " per-attachment byte ceiling"
+                ) from None
+            return await send_once(stored.data)
+    except AttachmentContentUnavailableError as exc:
+        raise AdapterPermanentError(
+            f"Discord attachment content is unavailable: {exc.reason}"
+        ) from None
+    except AttachmentTransferPermitTimeoutError:
+        raise AdapterSendError(
+            "Discord attachment transfer could not acquire a permit"
+        ) from None
+    except TimeoutError:
+        if entered_send:
+            raise AdapterPermanentError(
+                "Discord attachment upload acceptance is unknown after the"
+                " configured transfer deadline; inspect the channel before replay"
+            ) from None
+        raise AdapterSendError(
+            "Discord attachment transfer exceeded the configured deadline"
+        ) from None
+    finally:
+        if held:
+            await permit_cm.__aexit__(None, None, None)
+
+
+def validate_retained_attachment(value: object) -> str:
+    """Validate one rendered attachment descriptor; return its content ref.
+
+    A rendered attachment payload may only ask for durable retained bytes:
+    a malformed descriptor, an unavailable state, or a content reference
+    outside the canonical form is a renderer defect the delivery gate
+    refuses permanently. Shared by the real adapter and the offline fake.
+    """
+    try:
+        descriptor = AttachmentDescriptor.from_payload(value)
+    except AttachmentDescriptorError as exc:
+        raise AdapterPermanentError(
+            f"Discord attachment payload is malformed: {exc}"
+        ) from None
+    if not descriptor.retained or descriptor.content_ref is None:
+        raise AdapterPermanentError(
+            "Discord attachment payload must reference retained content"
+        )
+    return descriptor.content_ref
+
+
+def validate_attachment_caption(text: object) -> None:
+    """Validate the optional caption on a delivered attachment payload.
+
+    An attachment send may carry no caption at all; a caption that exists
+    obeys the same character bound as a text message. Shared by the real
+    adapter and the offline fake.
+    """
+    limit = CAPABILITIES.max_text_chars
+    if text is None:
+        return
+    if not isinstance(text, str) or (limit and len(text) > limit):
+        raise AdapterPermanentError(
+            "Discord attachment caption must be text of at most 2000 characters"
+        )
 
 
 class DiscordAdapter(AdapterContract):
@@ -404,7 +694,7 @@ class DiscordAdapter(AdapterContract):
         self.ctx: AdapterContext | None = None
         self._session: DiscordSession | None = None
         self._ingress: asyncio.Task[None] | None = None
-        self._queue: asyncio.Queue[CanonicalEvent] = asyncio.Queue(INGRESS_CAPACITY)
+        self._queue: asyncio.Queue[_InboundWork] = asyncio.Queue(INGRESS_CAPACITY)
         self._accepting = False
         self._ingress_error = False
         self._dropped = 0
@@ -469,10 +759,31 @@ class DiscordAdapter(AdapterContract):
         author_id: str,
         author_name: str,
         reply_reference: tuple[str, str] | None = None,
+        attachments: tuple[NativeAttachment, ...] = (),
     ) -> None:
         if not self._accepting:
             return
-        event = message_event(
+        if not attachments:
+            event = message_event(
+                self.adapter_id,
+                channel=channel,
+                message_id=message_id,
+                text=text,
+                timestamp=timestamp,
+                guild_id=guild_id,
+                author_id=author_id,
+                author_name=author_name,
+                reply_reference=reply_reference,
+            )
+            self._admit(event)
+            return
+        # One message, one canonical event: the first native attachment is
+        # the primary one and the total count rides the native metadata
+        # namespace, so a multi-attachment message never silently pretends
+        # to carry one file.
+        primary = attachments[0]
+        descriptor = declared_descriptor(primary)
+        event = file_event(
             self.adapter_id,
             channel=channel,
             message_id=message_id,
@@ -481,17 +792,26 @@ class DiscordAdapter(AdapterContract):
             guild_id=guild_id,
             author_id=author_id,
             author_name=author_name,
+            attachment=descriptor.to_declared_payload(),
+            native_attachment_id=primary.native_id,
+            attachment_count=len(attachments),
             reply_reference=reply_reference,
         )
-        self._admit(event)
+        self._admit(event, attachment=primary, descriptor=descriptor)
 
-    def _admit(self, event: CanonicalEvent) -> None:
+    def _admit(
+        self,
+        event: CanonicalEvent,
+        *,
+        attachment: NativeAttachment | None = None,
+        descriptor: AttachmentDescriptor | None = None,
+    ) -> None:
         if not self._accepting:
             return
         if self._is_stale_event(event):
             return
         try:
-            self._queue.put_nowait(event)
+            self._queue.put_nowait(_InboundWork(event, attachment, descriptor))
         except asyncio.QueueFull:
             self._dropped += 1
 
@@ -729,9 +1049,9 @@ class DiscordAdapter(AdapterContract):
 
     async def _consume(self, ctx: AdapterContext) -> None:
         while True:
-            event = await self._queue.get()
+            work = await self._queue.get()
             try:
-                await self._admit_with_backpressure(event)
+                await self._admit_with_backpressure(work)
             except asyncio.CancelledError:
                 self._dropped += 1
                 raise
@@ -747,12 +1067,149 @@ class DiscordAdapter(AdapterContract):
             finally:
                 self._queue.task_done()
 
-    async def _admit_with_backpressure(self, event: CanonicalEvent) -> None:
+    async def _resolve_inbound_transfer(
+        self, work: _InboundWork, acquire_budget: float | None = None
+    ) -> tuple[CanonicalEvent, InboundAttachmentContent | None]:
+        """Resolve one queued decode's attachment transfer under the seam.
+
+        The runtime seam owns the transfer budgets: no transfer starts while
+        the attachment policy is disabled, a declared size beyond the
+        per-attachment ceiling never leaves the wire readable, and a fetch
+        holds one bounded permit inside the configured transfer deadline.
+        A transfer that did not complete admits the descriptor-only event
+        with the honest stable reason instead of guessing at bytes. A
+        transfer that only ran out of budget — permit contention, a
+        deadline that cut the read — is transient and retries inside this
+        admission's budget, matching core's permit doctrine and the
+        delivery leg's own classification.
+        """
+        event, attachment, descriptor = work.event, work.attachment, work.descriptor
+        if attachment is None or descriptor is None:
+            return event, None
+        seam = self.ctx.attachments if self.ctx is not None else None
+        if seam is None or not seam.policy.enabled:
+            return self._descriptor_only(event, descriptor, "policy_disabled")
+        ceiling = seam.policy.max_attachment_bytes
+        if attachment.size is not None and attachment.size > ceiling:
+            # The declared size refuses before the wire: an attachment that
+            # announces itself beyond the ceiling is never downloaded.
+            return self._descriptor_only(event, descriptor, "oversized")
+        try:
+            data = await self._bounded_read(seam, attachment, ceiling, acquire_budget)
+        except AttachmentFetchRefused as refused:
+            return self._descriptor_only(event, descriptor, refused.reason)
+        except TimeoutError as busy:
+            # Permit expiry subclasses TimeoutError, and a deadline that cut
+            # the read mid-body raises the bare family: both are transient
+            # budget pressure core's doctrine keeps out of the terminal
+            # verdict — the delivery leg classifies the same pair transient —
+            # so they re-raise into the admission's retry budget instead of
+            # consuming the event as fetch_exhausted on the first attempt.
+            raise DurableIngressDeferredError(
+                event.event_id, ("transfer_busy",)
+            ) from busy
+        if len(data) > ceiling:
+            # The measured length is the authority a lying declared size can
+            # never override; the bytes are dropped, never stored.
+            return self._descriptor_only(event, descriptor, "oversized")
+        return event, InboundAttachmentContent(data=data, declared_size=attachment.size)
+
+    def _descriptor_only(
+        self,
+        event: CanonicalEvent,
+        descriptor: AttachmentDescriptor,
+        reason: str,
+    ) -> tuple[CanonicalEvent, None]:
+        ctx = self.ctx
+        if ctx is not None:
+            ctx.logger.warning(
+                "Discord attachment admitted descriptor-only (%s)", reason
+            )
+        unavailable = descriptor.with_unavailable(reason).to_payload()
+        resolved = replace_event(
+            event, payload={**event.payload, "attachment": unavailable}
+        )
+        return resolved, None
+
+    async def _bounded_read(
+        self,
+        seam: AttachmentRuntimeSeam,
+        attachment: NativeAttachment,
+        ceiling: int,
+        acquire_budget: float | None = None,
+    ) -> bytes:
+        """Read the native attachment's bytes inside the seam's budgets.
+
+        The source streams through a running accumulator that refuses once
+        the bytes pass the per-attachment ceiling, so a body beyond the cap
+        is never fully buffered. SDK and CDN failures sanitize into one
+        refused outcome; they never propagate with exception text into the
+        canonical stream.
+        """
+        buffer = bytearray()
+        try:
+            permit_cm = seam.permits.acquire()
+            if acquire_budget is None:
+                await permit_cm.__aenter__()
+            else:
+                # A busy gate must not stall one admission for the
+                # permit's own long wait: the acquisition is bounded by
+                # the admission's remaining retry budget, and its expiry
+                # surfaces through the same TimeoutError family as
+                # permit contention — transient budget pressure.
+                async with asyncio.timeout(acquire_budget):
+                    await permit_cm.__aenter__()
+            try:
+                async with asyncio.timeout(seam.policy.transfer_timeout_seconds):
+                    # aclosing binds the stream context to this permit
+                    # scope: a refusal mid-read closes the reader here
+                    # instead of leaving an open CDN response to finalizer
+                    # timing.
+                    async with contextlib.aclosing(attachment.chunks()) as chunks:
+                        async for chunk in chunks:
+                            buffer.extend(chunk)
+                            if len(buffer) > ceiling:
+                                raise AttachmentFetchRefused("oversized")
+            finally:
+                await permit_cm.__aexit__(None, None, None)
+        except (AttachmentFetchRefused, TimeoutError):
+            # A refused read stays terminal as raised; the TimeoutError
+            # family — permit expiry subclasses it, the configured deadline
+            # raises it — is transient budget pressure that propagates to
+            # the admission's retry ownership instead of terminalizing.
+            raise
+        except Exception:
+            raise AttachmentFetchRefused("fetch_exhausted") from None
+        return bytes(buffer)
+
+    async def _admit_with_backpressure(self, work: _InboundWork) -> None:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + INGRESS_RETRY_BUDGET
         while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                # The transfer stayed budget-blocked past this admission's
+                # retry window: the honest terminal is the exhausted
+                # descriptor, not a silent drop.
+                event, carried = self._descriptor_only(
+                    work.event, work.descriptor, "fetch_exhausted"
+                )
+            else:
+                try:
+                    event, carried = await self._resolve_inbound_transfer(
+                        work, remaining
+                    )
+                except DurableIngressDeferredError:
+                    await asyncio.sleep(min(INGRESS_RETRY_INTERVAL, remaining))
+                    continue
+            break
+        # The admission gate gets its own retry window: a slow-but-legal
+        # transfer spent the resolution budget above and must not shorten
+        # the gate's wait here.
+        deadline = loop.time() + INGRESS_RETRY_BUDGET
+        while True:
             try:
-                await self.admit_inbound(event, "live")
+                await self.admit_inbound(event, "live", attachment=carried)
                 return
             except DurableIngressDeferredError:
                 remaining = deadline - loop.time()
@@ -824,8 +1281,14 @@ class DiscordAdapter(AdapterContract):
         validate_destination(result.target_channel, self._config.channel_allowlist)
         channel = parse_channel(result.target_channel)
         operation = validate_native_payload(result.payload)
+        attachment_ref = result.payload.get("attachment")
         text = result.payload.get("text")
-        if operation is None or operation.kind in ("reply", "edit"):
+        if operation is None or operation.kind == "reply":
+            if attachment_ref is not None:
+                validate_attachment_caption(text)
+            else:
+                validate_text_body(text)
+        elif operation.kind == "edit":
             validate_text_body(text)
         else:
             text = None
@@ -851,13 +1314,57 @@ class DiscordAdapter(AdapterContract):
         try:
             if operation is None or operation.kind == "reply":
                 reply_target = operation.target if operation is not None else None
-                submitted = True
-                native_id = await self._session.send(
-                    channel,
-                    text,
-                    send_nonce(result, channel, text, reply_target),
-                    reply=reply_target,
-                )
+                if attachment_ref is None:
+                    submitted = True
+                    native_id = await self._session.send(
+                        channel,
+                        text,
+                        send_nonce(result, channel, text, reply_target),
+                        reply=reply_target,
+                    )
+                else:
+                    # The retained bytes travel through the runtime seam's
+                    # budgets before and while the request is on the wire:
+                    # one bounded permit and the configured transfer deadline
+                    # cover the load and the upload together, and core's
+                    # integrity verification stands between the event and
+                    # the wire. The session binds locally so the upload uses
+                    # exactly the availability this call observed.
+                    descriptor = attachment_descriptor_from_event_payload(
+                        result.payload
+                    )
+                    session = self._session
+                    nonce = send_nonce(
+                        result,
+                        channel,
+                        text or "",
+                        reply_target,
+                        descriptor.content_ref,
+                    )
+
+                    async def upload(data: bytes) -> str:
+                        nonlocal submitted
+                        submitted = True
+                        # The upload leg runs under this function's own
+                        # transfer deadline, which bounds the load and the
+                        # wire call together; the fixed text-send timeout
+                        # must not cut a legal multipart upload short.
+                        return await session.send(
+                            channel,
+                            text or "",
+                            nonce,
+                            reply=reply_target,
+                            attachment=(
+                                data,
+                                descriptor.filename or "attachment",
+                                descriptor.mime_type,
+                            ),
+                            timeout=None,
+                        )
+
+                    native_id = await deliver_retained_attachment(
+                        self.ctx, result.event_id, descriptor.content_ref or "", upload
+                    )
             elif operation.kind == "edit":
                 # An edit replaces the target in place and mints no new
                 # native message identity of its own. Same-target edits

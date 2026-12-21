@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime
 
 import hikari
@@ -10,7 +10,7 @@ from aiohttp import ClientConnectionError
 from hikari.messages import MessageReferenceType
 from medre.core.contracts import AdapterPermanentError, AdapterSendError
 
-from .adapter import custom_emoji_parts
+from .adapter import NativeAttachment, custom_emoji_parts
 from .config import DiscordConfig, parse_channel
 
 START_TIMEOUT = 20
@@ -29,6 +29,23 @@ RETRYABLE_HTTP_STATUSES = frozenset((500, 502, 503, 504))
 # Discord's error code for an absent message target; other 404 codes identify
 # a different missing resource and never establish the message's state.
 UNKNOWN_MESSAGE_CODE = 10008
+
+
+def attachment_chunks(
+    item: hikari.messages.Attachment,
+) -> Callable[[], AsyncIterator[bytes]]:
+    """Bind one hikari attachment's CDN body as a bounded chunk source.
+
+    The stream context closes with the generator, so a refusal mid-read or
+    a cancelled transfer never leaks an open CDN response.
+    """
+
+    async def chunks() -> AsyncIterator[bytes]:
+        async with item.stream() as reader:
+            async for chunk in reader:
+                yield chunk
+
+    return chunks
 
 
 class _RestLogSanitizer(logging.Filter):
@@ -93,7 +110,18 @@ class DiscordSession:
         self,
         config: DiscordConfig,
         on_message: Callable[
-            [str, str, str, datetime, str, str, str, tuple[str, str] | None], None
+            [
+                str,
+                str,
+                str,
+                datetime,
+                str,
+                str,
+                str,
+                tuple[str, str] | None,
+                tuple[NativeAttachment, ...],
+            ],
+            None,
         ],
         logger: logging.Logger,
         on_typing: Callable[[str, str, datetime], Awaitable[None]] | None = None,
@@ -153,25 +181,72 @@ class DiscordSession:
                 return str(referenced.channel_id), str(referenced.id)
             return None
 
+        def native_attachments(
+            message: hikari.Message,
+        ) -> tuple[NativeAttachment, ...]:
+            # Message Content intent gates attachment fields on guild
+            # messages; the relay requires that intent, so a message that
+            # arrives without its attachment list is indistinguishable from
+            # one that carries none.
+            attachments: list[NativeAttachment] = []
+            for item in message.attachments or ():
+                duration = item.duration
+                attachments.append(
+                    NativeAttachment(
+                        native_id=str(item.id),
+                        filename=(
+                            item.filename
+                            if isinstance(item.filename, str) and item.filename
+                            else None
+                        ),
+                        mime_type=(
+                            item.media_type
+                            if isinstance(item.media_type, str) and item.media_type
+                            else None
+                        ),
+                        size=(
+                            item.size
+                            if isinstance(item.size, int)
+                            and not isinstance(item.size, bool)
+                            else None
+                        ),
+                        width=item.width,
+                        height=item.height,
+                        duration_ms=(
+                            round(duration * 1000)
+                            if isinstance(duration, (int, float))
+                            and not isinstance(duration, bool)
+                            else None
+                        ),
+                        chunks=attachment_chunks(item),
+                    )
+                )
+            return tuple(attachments)
+
         async def on_create(event: hikari.GuildMessageCreateEvent) -> None:
             if (
                 not self._ready
                 or int(event.channel_id) not in self._channels
                 or event.is_bot
                 or event.is_webhook
-                or not event.content
             ):
                 return
-            member = event.message.member
+            message = event.message
+            attachments = native_attachments(message)
+            content = event.content
+            if not content and not attachments:
+                return
+            member = message.member
             on_message(
                 str(event.channel_id),
                 str(event.message_id),
-                event.content,
-                event.message.timestamp,
+                content or "",
+                message.timestamp,
                 str(event.guild_id),
                 str(event.author.id),
                 member.display_name if member else event.author.display_name,
                 reply_reference(event),
+                attachments,
             )
 
         async def on_typing_event(event: hikari.GuildTypingEvent) -> None:
@@ -510,13 +585,30 @@ class DiscordSession:
         return True
 
     async def send(
-        self, channel: int, text: str, nonce: str, *, reply: str | None = None
+        self,
+        channel: int,
+        text: str,
+        nonce: str,
+        *,
+        reply: str | None = None,
+        attachment: tuple[bytes, str, str | None] | None = None,
+        timeout: float | None = SEND_TIMEOUT,
     ) -> str:
         if not self._ready or not self.connected:
             raise AdapterSendError("Discord Gateway is disconnected")
         try:
-            async with asyncio.timeout(SEND_TIMEOUT):
-                message = await self._create_message(channel, text, nonce, reply)
+            if timeout is None:
+                # The caller owns the deadline: the attachment upload leg
+                # runs under the adapter's transfer budget, which already
+                # bounds the load and the wire call together.
+                message = await self._create_message(
+                    channel, text, nonce, reply, attachment
+                )
+            else:
+                async with asyncio.timeout(timeout):
+                    message = await self._create_message(
+                        channel, text, nonce, reply, attachment
+                    )
         except AdapterSendError:
             raise
         except Exception:
@@ -530,7 +622,12 @@ class DiscordSession:
         return str(message.id)
 
     async def _create_message(
-        self, channel: int, text: str, nonce: str, reply: str | None = None
+        self,
+        channel: int,
+        text: str,
+        nonce: str,
+        reply: str | None = None,
+        attachment: tuple[bytes, str, str | None] | None = None,
     ) -> hikari.Message:
         for retry in (False, True):
             try:
@@ -541,6 +638,14 @@ class DiscordSession:
                     "role_mentions": False,
                     "nonce": nonce,
                 }
+                if attachment is not None:
+                    # Raw retained bytes upload as one multipart file whose
+                    # name and media type come from the canonical descriptor,
+                    # never from a regenerated or source-URL-derived name.
+                    data, filename, mimetype = attachment
+                    kwargs["attachment"] = hikari.files.Bytes(
+                        data, filename, mimetype=mimetype
+                    )
                 if reply is not None:
                     # A vanished target degrades to a plain message instead of
                     # failing the send.

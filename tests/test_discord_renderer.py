@@ -30,6 +30,7 @@ from medre.core.events import (
     NativeMetadata,
     NativeRef,
 )
+from medre.core.events.attachments import AttachmentDescriptor
 from medre.core.events.canonical import RelationTargetFact
 from medre.core.rendering.renderer import RenderingContext
 from msgspec.structs import replace as replace_event
@@ -910,7 +911,7 @@ async def test_unrepresented_relations_still_report_their_fallback(renderer):
     assert result.fallback_applied == "relation_thread"
 
 
-@pytest.mark.parametrize("kind", [EventKind.SYSTEM_AUDIT, EventKind.MESSAGE_FILE])
+@pytest.mark.parametrize("kind", [EventKind.SYSTEM_AUDIT])
 def test_non_text_event_does_not_select_renderer(renderer, kind):
     event = replace_event(message(), event_kind=kind)
     ctx = RenderingContext(
@@ -1112,3 +1113,123 @@ async def test_unusable_sender_leaves_no_prefix_metadata(renderer, monkeypatch):
     result = await render(renderer)
     assert result.payload["text"] == "Hello from Matrix"
     assert not any(key.startswith("relay_prefix_") for key in result.metadata)
+
+
+HELLO_REF = (
+    "sha256:" + "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+)
+
+
+def file_event_payload(
+    *,
+    caption: str = "",
+    retained: bool = True,
+    **fields: object,
+) -> CanonicalEvent:
+    payload: dict[str, object] = {}
+    if caption:
+        payload["text"] = caption
+    if retained:
+        payload["attachment"] = AttachmentDescriptor(
+            kind="file",
+            filename="notes.txt",
+            mime_type="text/plain",
+            size_bytes=5,
+            content_ref=HELLO_REF,
+        ).to_payload()
+    else:
+        payload["attachment"] = (
+            AttachmentDescriptor(kind="file", filename="notes.txt", size_bytes=5)
+            .with_unavailable("oversized")
+            .to_payload()
+        )
+    payload.update(fields)
+    return CanonicalEvent(
+        event_id="discord:ds-bridge:123456789012345678:61",
+        event_kind=EventKind.MESSAGE_FILE,
+        schema_version=1,
+        timestamp=datetime.now(timezone.utc),
+        source_adapter="source",
+        source_transport_id="matrix",
+        source_channel_id="!room:example.org",
+        parent_event_id=None,
+        lineage=(),
+        relations=(),
+        payload=payload,
+        metadata=EventMetadata(),
+    )
+
+
+async def test_file_events_render_for_discord_targets(renderer):
+    assert renderer.can_render(
+        file_event_payload(),
+        RenderingContext(
+            target_adapter=TARGET,
+            target_platform="discord",
+            delivery_strategy="direct",
+        ),
+    )
+    assert not renderer.can_render(
+        file_event_payload(),
+        RenderingContext(
+            target_adapter="other-bridge",
+            target_platform="discord",
+            delivery_strategy="direct",
+        ),
+    )
+
+
+async def test_retained_attachment_renders_the_native_payload(renderer):
+    result = await render(
+        renderer, file_event_payload(caption="see notes"), target_channel=CHANNEL
+    )
+    assert result.payload["attachment"]["content_ref"] == HELLO_REF
+    assert result.payload["attachment"]["filename"] == "notes.txt"
+    assert result.payload["text"] == "[MA] River: see notes"
+    assert result.metadata["discord_operation"] == "create_message"
+    assert result.fallback_applied is None
+
+
+async def test_attachment_only_render_carries_no_caption_text(renderer):
+    result = await render(renderer, file_event_payload(), target_channel=CHANNEL)
+    assert result.payload["attachment"]["content_ref"] == HELLO_REF
+    assert result.payload["text"] == ""
+    assert result.metadata["discord_operation"] == "create_message"
+
+
+async def test_unavailable_attachment_renders_readable_prose(renderer):
+    result = await render(
+        renderer,
+        file_event_payload(caption="see notes", retained=False),
+        target_channel=CHANNEL,
+    )
+    assert "attachment" not in result.payload
+    assert "notes.txt" in result.payload["text"]
+    assert "see notes" in result.payload["text"]
+
+
+async def test_fallback_strategy_keeps_attachment_prose(renderer):
+    result = await render(
+        renderer,
+        file_event_payload(retained=True),
+        target_channel=CHANNEL,
+        delivery_strategy="fallback_text",
+    )
+    assert "attachment" not in result.payload
+    assert "notes.txt" in result.payload["text"]
+
+
+async def test_bound_reply_renders_with_the_attachment(renderer):
+    relation = EventRelation(
+        relation_type="reply",
+        target_event_id="canonical-target",
+        target_native_ref=NativeRef(TARGET, CHANNEL, "111"),
+        key=None,
+        fallback_text=None,
+    )
+    event = replace_event(file_event_payload(), relations=(relation,))
+    result = await render(renderer, event, target_channel=CHANNEL)
+    assert result.payload["attachment"]["content_ref"] == HELLO_REF
+    assert result.payload["reply"] == "111"
+    assert result.payload["reply_must_exist"] is False
+    assert result.payload["mentions_reply"] is False

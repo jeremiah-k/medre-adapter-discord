@@ -105,6 +105,7 @@ def incoming(channel="11", *, bot=False, webhook=False, reply=None, referenced=N
             member=None,
             message_reference=reply,
             referenced_message=referenced,
+            attachments=(),
         ),
         author=SimpleNamespace(id=73, display_name="Example sender"),
     )

@@ -20,7 +20,11 @@ from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
 import pytest
-from medre.core.contracts import AdapterContext, AdapterPermanentError
+from medre.core.contracts import (
+    AdapterContext,
+    AdapterPermanentError,
+    AdapterSendError,
+)
 from medre.core.events.canonical import NativeMessageRef, NativeRef
 from medre.core.rendering.renderer import RenderingContext, RenderingResult
 from medre.core.storage.sqlite.storage import SQLiteStorage
@@ -135,6 +139,50 @@ async def test_fake_deliver_refuses_destinations_outside_the_allowlist():
             )
     finally:
         await fake.stop()
+
+
+async def test_fake_deliver_mirrors_the_stopped_send_contract():
+    # The stopped real adapter's send is transient for every operation core
+    # may reschedule and terminal for an edit, and its destination and
+    # payload gates refuse ahead of the availability verdict, so a
+    # malformed payload keeps its permanent refusal even when stopped. The
+    # fake mirrors both orders.
+    fake = FakeDiscordAdapter("discord_bridge")
+    with pytest.raises(AdapterPermanentError, match="allowed channel"):
+        await fake.deliver(
+            RenderingResult("source", "discord_bridge", "999", {"text": "hi"})
+        )
+    with pytest.raises(AdapterPermanentError, match="positive snowflake"):
+        await fake.deliver(
+            RenderingResult(
+                "source",
+                "discord_bridge",
+                SAMPLE_CHANNEL,
+                {"text": "b", "edit": "not-a-snowflake"},
+            )
+        )
+    for payload, transient in (
+        ({"text": "hello"}, True),
+        (
+            {
+                "text": "a caption",
+                "attachment": {
+                    "kind": "file",
+                    "filename": "hello.txt",
+                    "size_bytes": 5,
+                    "content_ref": "sha256:" + "0" * 64,
+                },
+            },
+            True,
+        ),
+        ({"delete": "18446744073709551615"}, True),
+        ({"text": "Replacement body", "edit": "18446744073709551615"}, False),
+    ):
+        with pytest.raises(AdapterSendError, match="stopped") as unavailable:
+            await fake.deliver(
+                RenderingResult("source", "discord_bridge", SAMPLE_CHANNEL, payload)
+            )
+        assert unavailable.value.transient is transient
 
 
 async def test_durable_admission_creates_the_edit_without_a_native_ref(tmp_path):
