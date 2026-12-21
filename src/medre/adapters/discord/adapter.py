@@ -1294,6 +1294,10 @@ class DiscordAdapter(AdapterContract):
                     async def upload(data: bytes) -> str:
                         nonlocal submitted
                         submitted = True
+                        # The upload leg runs under this function's own
+                        # transfer deadline, which bounds the load and the
+                        # wire call together; the fixed text-send timeout
+                        # must not cut a legal multipart upload short.
                         return await session.send(
                             channel,
                             text or "",
@@ -1304,6 +1308,7 @@ class DiscordAdapter(AdapterContract):
                                 descriptor.filename or "attachment",
                                 descriptor.mime_type,
                             ),
+                            timeout=None,
                         )
 
                     native_id = await deliver_retained_attachment(

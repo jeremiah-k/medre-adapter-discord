@@ -592,14 +592,23 @@ class DiscordSession:
         *,
         reply: str | None = None,
         attachment: tuple[bytes, str, str | None] | None = None,
+        timeout: float | None = SEND_TIMEOUT,
     ) -> str:
         if not self._ready or not self.connected:
             raise AdapterSendError("Discord Gateway is disconnected")
         try:
-            async with asyncio.timeout(SEND_TIMEOUT):
+            if timeout is None:
+                # The caller owns the deadline: the attachment upload leg
+                # runs under the adapter's transfer budget, which already
+                # bounds the load and the wire call together.
                 message = await self._create_message(
                     channel, text, nonce, reply, attachment
                 )
+            else:
+                async with asyncio.timeout(timeout):
+                    message = await self._create_message(
+                        channel, text, nonce, reply, attachment
+                    )
         except AdapterSendError:
             raise
         except Exception:

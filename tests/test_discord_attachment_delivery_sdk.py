@@ -199,6 +199,30 @@ async def test_deliver_requires_the_attachment_policy_for_retained_content(gatew
         await adapter.stop()
 
 
+async def test_deliver_lets_a_slow_upload_run_past_the_fixed_send_timeout(gateway):
+    # The multipart upload leg is governed by the adapter's transfer
+    # deadline, not the fixed text-send timeout: a nine-second upload
+    # inside a twelve-second transfer budget completes instead of being
+    # cut as an unknown-acceptance permanent error.
+    seam = attachment_seam({hello_ref(): b"hello"}, transfer_timeout_seconds=12.0)
+
+    async def slow_upload(*args, **kwargs):
+        await asyncio.sleep(9.0)
+        return SimpleNamespace(id=1234, channel_id=11)
+
+    gateway.rest.create_message = AsyncMock(side_effect=slow_upload)
+    adapter = await started_adapter(context(attachments=seam))
+    try:
+        handoff = await adapter.deliver(
+            result({"text": "a caption", "attachment": hello_descriptor()})
+        )
+        assert handoff.native_message_id == "1234"
+        upload = gateway.rest.create_message.await_args
+        assert upload.args[1] == "a caption"
+    finally:
+        await adapter.stop()
+
+
 async def test_deliver_refuses_unavailable_retained_content(gateway):
     class _Missing:
         async def load_for_event(self, event_id: str, content_ref: str):
