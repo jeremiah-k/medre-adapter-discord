@@ -13,17 +13,21 @@ from medre.core.contracts import (
     AdapterSendError,
 )
 from medre.core.contracts.typing import TypingUpdate
+from medre.core.events import EventKind
+from medre.core.events.attachments import AttachmentDescriptor
 from medre.core.events.canonical import CanonicalEvent
-from medre.core.events.kinds import EventKind
 from medre.core.rendering.renderer import RenderingResult
 
 from .adapter import (
+    attachment_descriptor_from_event_payload,
+    load_retained_attachment,
+    validate_attachment_caption,
     validate_destination,
     validate_native_payload,
     validate_text_body,
 )
 from .config import SAMPLE_CHANNEL
-from .events import fake_event
+from .events import fake_event, file_event
 from .profile import CAPABILITIES, VERSION
 
 # One allocator per adapter id, shared at module scope, feeds ingress and
@@ -53,6 +57,10 @@ class FakeDiscordAdapter(AdapterContract):
         self._capabilities = CAPABILITIES
         self.ctx: AdapterContext | None = None
         self.last_typing: TypingUpdate | None = None
+        # Retained attachment bytes the fake loaded for delivery, recorded
+        # so parity tests can assert the same seam-driven load the real
+        # adapter performs before any upload.
+        self.delivered_attachments: list[dict[str, object]] = []
 
     async def send_typing(self, update: TypingUpdate) -> None:
         """Mirror the real adapter's typing lifecycle guards."""
@@ -90,22 +98,47 @@ class FakeDiscordAdapter(AdapterContract):
         text: str,
         event_kind: str,
         reply_to_native_id: str | None = None,
+        attachment: tuple[bytes, str] | None = None,
     ) -> CanonicalEvent:
-        if event_kind != EventKind.MESSAGE_TEXT:
-            raise ValueError("the Discord fake supports text messages")
         timestamp = self.ctx.clock() if self.ctx else datetime.now(UTC)
         reference = (
             (SAMPLE_CHANNEL, reply_to_native_id)
             if reply_to_native_id is not None
             else None
         )
-        return fake_event(
-            self.adapter_id,
-            text,
-            timestamp,
-            message_id=_next_native_id(self.adapter_id),
-            reply_reference=reference,
-        )
+        message_id = _next_native_id(self.adapter_id)
+        if event_kind == EventKind.MESSAGE_TEXT:
+            if attachment is not None:
+                raise ValueError("a Discord text message carries no attachment")
+            return fake_event(
+                self.adapter_id,
+                text,
+                timestamp,
+                message_id=message_id,
+                reply_reference=reference,
+            )
+        if event_kind == EventKind.MESSAGE_FILE:
+            if attachment is None:
+                raise ValueError("a Discord file message carries attachment bytes")
+            data, filename = attachment
+            descriptor = AttachmentDescriptor(
+                kind="file", filename=filename, size_bytes=len(data)
+            )
+            return file_event(
+                self.adapter_id,
+                channel=SAMPLE_CHANNEL,
+                message_id=message_id,
+                text=text,
+                timestamp=timestamp,
+                guild_id="1",
+                author_id="2",
+                author_name="Example sender",
+                attachment=descriptor.to_declared_payload(),
+                native_attachment_id=None,
+                attachment_count=1,
+                reply_reference=reference,
+            )
+        raise ValueError("the Discord fake supports text and file messages only")
 
     async def deliver(self, result: RenderingResult) -> AdapterHandoffResult:
         if not self.ctx:
@@ -114,13 +147,33 @@ class FakeDiscordAdapter(AdapterContract):
         # refuse the same misrouted or malformed deliveries.
         validate_destination(result.target_channel, self.channel_allowlist)
         operation = validate_native_payload(result.payload)
+        attachment_ref = result.payload.get("attachment")
         text = result.payload.get("text")
-        if operation is None or operation.kind in ("reply", "edit"):
-            validate_text_body(text)
-        # A native reaction, edit, or delete leaves its target in place and
-        # mints no new native message identity; text-bearing sends mint
-        # fresh ids that round-trip as targets.
         if operation is None or operation.kind == "reply":
+            if attachment_ref is not None:
+                validate_attachment_caption(text)
+            else:
+                validate_text_body(text)
+        elif operation.kind == "edit":
+            validate_text_body(text)
+        else:
+            text = None
+        # A native reaction, edit, or delete leaves its target in place and
+        # mints no new native message identity; text-bearing sends — with or
+        # without an attachment — mint fresh ids that round-trip as targets.
+        if operation is None or operation.kind == "reply":
+            if attachment_ref is not None:
+                descriptor = attachment_descriptor_from_event_payload(result.payload)
+                data = await load_retained_attachment(
+                    self.ctx, result.event_id, descriptor.content_ref or ""
+                )
+                self.delivered_attachments.append(
+                    {
+                        "content_ref": descriptor.content_ref,
+                        "data": data,
+                        "filename": descriptor.filename,
+                    }
+                )
             native_id = _next_native_id(self.adapter_id)
         else:
             native_id = None
