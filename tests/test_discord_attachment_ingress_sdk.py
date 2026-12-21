@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -30,7 +31,7 @@ from medre.core.ingress import (
     AttachmentTransferPermits,
     StoredAttachmentContent,
 )
-from medre.core.ingress.types import AdmissionResult
+from medre.core.ingress.types import AdmissionResult, DurableIngressDeferredError
 
 from medre.adapters.discord.adapter import DiscordAdapter
 from medre.adapters.discord.config import DiscordConfig
@@ -473,6 +474,71 @@ async def test_text_only_messages_still_decode_as_text(gateway):
         assert args.args[0].event_kind == "message.text"
         assert args.args[0].payload == {"text": "Example text"}
         assert args.kwargs.get("attachment") is None
+    finally:
+        await adapter.stop()
+
+
+async def test_gateway_admits_a_slow_legal_transfer_past_a_deferral(gateway):
+    import hikari
+
+    # A slow-but-legal read spends the resolution window its own budget:
+    # the admission gate gets a fresh retry window, so a transfer that
+    # outlasts the shared budget followed by one busy-gate deferral still
+    # admits the decoded bytes instead of dropping them.
+    calls = 0
+
+    async def defer_once(event, provenance, *, attachment=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise DurableIngressDeferredError(event.event_id, ("gate_busy",))
+        return AdmissionResult(event.event_id, True, provenance, "pending")
+
+    ctx = context(attachments=attachment_seam({}))
+    ctx.admit_inbound = AsyncMock(side_effect=defer_once)
+    adapter = await started_adapter(gateway, ctx)
+    try:
+        listen = gateway.listeners[hikari.GuildMessageCreateEvent]
+        consumed: list[bytes] = []
+        body = wire_attachment(reader=tracked_chunks([b"hello"], consumed, delay=1.2))
+        await listen(incoming(content=None, attachments=(body,)))
+        await adapter._queue.join()
+        assert calls == 2
+        args = ctx.admit_inbound.await_args
+        assert args is not None
+        assert args.kwargs["attachment"].data == b"hello"
+        assert consumed == [b"hello"]
+    finally:
+        await adapter.stop()
+
+
+async def test_gateway_bounds_a_busy_gate_by_the_admission_budget(gateway):
+    import hikari
+
+    # A gate that stays busy cannot hold one message's ingress for the
+    # permit's own long wait: the bounded acquire surfaces as transient
+    # budget pressure, and the exhausted descriptor terminalizes inside
+    # the admission window instead of blocking for the full permit wait.
+    seam = attachment_seam({}, max_concurrent=1, acquire_timeout=5.0)
+    ctx = context(attachments=seam)
+    adapter = await started_adapter(gateway, ctx)
+    try:
+        async with seam.permits.acquire():
+            listen = gateway.listeners[hikari.GuildMessageCreateEvent]
+            consumed: list[bytes] = []
+            body = wire_attachment(consumed=consumed)
+            start = time.monotonic()
+            await listen(incoming(content=None, attachments=(body,)))
+            await adapter._queue.join()
+            elapsed = time.monotonic() - start
+        assert elapsed < 3.0, "the busy gate blocked ingress past the budget"
+        args = ctx.admit_inbound.await_args
+        assert args is not None
+        assert (
+            args.args[0].payload["attachment"]["unavailable_reason"]
+            == "fetch_exhausted"
+        )
+        assert consumed == []
     finally:
         await adapter.stop()
 

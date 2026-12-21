@@ -1017,7 +1017,7 @@ class DiscordAdapter(AdapterContract):
                 self._queue.task_done()
 
     async def _resolve_inbound_transfer(
-        self, work: _InboundWork
+        self, work: _InboundWork, acquire_budget: float | None = None
     ) -> tuple[CanonicalEvent, InboundAttachmentContent | None]:
         """Resolve one queued decode's attachment transfer under the seam.
 
@@ -1044,7 +1044,7 @@ class DiscordAdapter(AdapterContract):
             # announces itself beyond the ceiling is never downloaded.
             return self._descriptor_only(event, descriptor, "oversized")
         try:
-            data = await self._bounded_read(seam, attachment, ceiling)
+            data = await self._bounded_read(seam, attachment, ceiling, acquire_budget)
         except AttachmentFetchRefused as refused:
             return self._descriptor_only(event, descriptor, refused.reason)
         except TimeoutError as busy:
@@ -1085,6 +1085,7 @@ class DiscordAdapter(AdapterContract):
         seam: AttachmentRuntimeSeam,
         attachment: NativeAttachment,
         ceiling: int,
+        acquire_budget: float | None = None,
     ) -> bytes:
         """Read the native attachment's bytes inside the seam's budgets.
 
@@ -1096,7 +1097,18 @@ class DiscordAdapter(AdapterContract):
         """
         buffer = bytearray()
         try:
-            async with seam.permits.acquire():
+            permit_cm = seam.permits.acquire()
+            if acquire_budget is None:
+                await permit_cm.__aenter__()
+            else:
+                # A busy gate must not stall one admission for the
+                # permit's own long wait: the acquisition is bounded by
+                # the admission's remaining retry budget, and its expiry
+                # surfaces through the same TimeoutError family as
+                # permit contention — transient budget pressure.
+                async with asyncio.timeout(acquire_budget):
+                    await permit_cm.__aenter__()
+            try:
                 async with asyncio.timeout(seam.policy.transfer_timeout_seconds):
                     # aclosing binds the stream context to this permit
                     # scope: a refusal mid-read closes the reader here
@@ -1107,6 +1119,8 @@ class DiscordAdapter(AdapterContract):
                             buffer.extend(chunk)
                             if len(buffer) > ceiling:
                                 raise AttachmentFetchRefused("oversized")
+            finally:
+                await permit_cm.__aexit__(None, None, None)
         except (AttachmentFetchRefused, TimeoutError):
             # A refused read stays terminal as raised; the TimeoutError
             # family — permit expiry subclasses it, the configured deadline
@@ -1121,21 +1135,27 @@ class DiscordAdapter(AdapterContract):
         loop = asyncio.get_running_loop()
         deadline = loop.time() + INGRESS_RETRY_BUDGET
         while True:
-            try:
-                event, carried = await self._resolve_inbound_transfer(work)
-            except DurableIngressDeferredError:
-                remaining = deadline - loop.time()
-                if remaining <= 0:
-                    # The transfer stayed budget-blocked past this
-                    # admission's retry window: the honest terminal is the
-                    # exhausted descriptor, not a silent drop.
-                    event, carried = self._descriptor_only(
-                        work.event, work.descriptor, "fetch_exhausted"
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                # The transfer stayed budget-blocked past this admission's
+                # retry window: the honest terminal is the exhausted
+                # descriptor, not a silent drop.
+                event, carried = self._descriptor_only(
+                    work.event, work.descriptor, "fetch_exhausted"
+                )
+            else:
+                try:
+                    event, carried = await self._resolve_inbound_transfer(
+                        work, remaining
                     )
-                else:
+                except DurableIngressDeferredError:
                     await asyncio.sleep(min(INGRESS_RETRY_INTERVAL, remaining))
                     continue
             break
+        # The admission gate gets its own retry window: a slow-but-legal
+        # transfer spent the resolution budget above and must not shorten
+        # the gate's wait here.
+        deadline = loop.time() + INGRESS_RETRY_BUDGET
         while True:
             try:
                 await self.admit_inbound(event, "live", attachment=carried)
