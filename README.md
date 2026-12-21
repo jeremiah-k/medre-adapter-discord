@@ -55,8 +55,12 @@ relay's own earlier messages in the destination channel, proven by a
 `bound_owned` binding fact that the renderer re-checks itself before the
 adapter touches anything — and native edits, deletions, and reaction additions in allowed channels feed the
 relay's canonical events. Deletions reach the relay one message at a time: a
-moderator's bulk delete never becomes a canonical event.
-Attachments remain outside this release.
+moderator's bulk delete never becomes a canonical event. Attachments relay
+natively in both directions: the first attachment of a message becomes a
+`message.file` event carrying its caption, retained bytes upload beside the
+text on delivery, and content the runtime attachment policy refuses — a
+disabled policy, an oversize file, a failed fetch — arrives as a readable
+descriptor instead of bytes.
 
 A message relayed from a Matrix room can appear as `[MA] River: See you at six`. Add an
 `origin_label` to the source adapter to show a name like `[MA] River/Workshop:`.
