@@ -6,7 +6,10 @@ decides the transfer under the runtime attachment seam — permit-gated,
 deadline-bounded, and capped at the configured per-attachment byte
 ceiling — and admits the verified plaintext bytes with the canonical
 event, or admits the descriptor-only event with the honest stable reason
-when the policy, the ceiling, or the source refuses the transfer.
+when the policy, the ceiling, or the source refuses the transfer. A
+transfer that only ran out of budget — permit contention, a deadline
+that cut the read — is transient: the admission retries it inside its
+budget before any exhausted descriptor is recorded.
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -28,7 +32,7 @@ from medre.core.ingress import (
 )
 from medre.core.ingress.types import AdmissionResult
 
-from medre.adapters.discord.adapter import DiscordAdapter, NativeAttachment
+from medre.adapters.discord.adapter import DiscordAdapter
 from medre.adapters.discord.config import DiscordConfig
 
 pytestmark = pytest.mark.sdk
@@ -67,7 +71,11 @@ class _Retained:
 
 
 def attachment_seam(
-    blobs: dict[str, bytes], *, max_concurrent: int = 2, **policy
+    blobs: dict[str, bytes],
+    *,
+    max_concurrent: int = 2,
+    acquire_timeout: float = 0.5,
+    **policy,
 ) -> AttachmentRuntimeSeam:
     limits = {
         "max_attachment_bytes": 10_485_760,
@@ -77,27 +85,41 @@ def attachment_seam(
     return AttachmentRuntimeSeam(
         policy=AttachmentPolicyState(enabled=True, **limits),
         permits=AttachmentTransferPermits(
-            max_concurrent=max_concurrent, acquire_timeout_seconds=0.5
+            max_concurrent=max_concurrent, acquire_timeout_seconds=acquire_timeout
         ),
         content=_Retained(blobs),
     )
 
 
-def native_attachment(*, size=5, filename="hello.txt", data=b"hello", read=None):
-    return NativeAttachment(
-        native_id="77",
-        filename=filename,
-        mime_type="text/plain",
-        size=size,
-        width=None,
-        height=None,
-        duration_ms=None,
-        read=read if read is not None else AsyncMock(return_value=data),
-    )
+def tracked_chunks(parts, consumed=None, error=None, delay=0.0):
+    """One async-iterable CDN reader yielding *parts*, recording consumption.
+
+    An optional *delay* applies before each chunk (a deadline probe) and an
+    optional *error* raises after the last chunk (a transport failure).
+    """
+
+    async def reader():
+        for part in parts:
+            if delay:
+                await asyncio.sleep(delay)
+            if consumed is not None:
+                consumed.append(part)
+            yield part
+        if error is not None:
+            raise error
+
+    return reader
 
 
-def wire_attachment(*, read=None, size=5, **overrides):
-    """One hikari-shaped message attachment carrying a fetchable body."""
+def wire_attachment(*, reader=None, consumed=None, size=5, **overrides):
+    """One hikari-shaped message attachment whose CDN body streams parts."""
+    if reader is None:
+        reader = tracked_chunks([b"hello"], consumed)
+
+    @asynccontextmanager
+    async def stream():
+        yield reader()
+
     return SimpleNamespace(
         id=77,
         filename="hello.txt",
@@ -112,7 +134,7 @@ def wire_attachment(*, read=None, size=5, **overrides):
         is_ephemeral=False,
         duration=None,
         waveform=None,
-        read=read if read is not None else AsyncMock(return_value=b"hello"),
+        stream=stream,
         **overrides,
     )
 
@@ -199,7 +221,8 @@ async def test_gateway_admits_attachment_only_messages(gateway):
     adapter = await started_adapter(gateway, ctx)
     try:
         listen = gateway.listeners[hikari.GuildMessageCreateEvent]
-        body = wire_attachment()
+        consumed: list[bytes] = []
+        body = wire_attachment(consumed=consumed)
         await listen(incoming(content=None, attachments=(body,)))
         args = await admit_attachment(adapter, ctx)
         event = args.args[0]
@@ -216,7 +239,7 @@ async def test_gateway_admits_attachment_only_messages(gateway):
         carried = args.kwargs["attachment"]
         assert carried.data == b"hello"
         assert carried.declared_size == 5
-        body.read.assert_awaited_once()
+        assert consumed == [b"hello"]
     finally:
         await adapter.stop()
 
@@ -246,14 +269,15 @@ async def test_gateway_refuses_oversize_attachments_before_fetching(gateway):
     adapter = await started_adapter(gateway, ctx)
     try:
         listen = gateway.listeners[hikari.GuildMessageCreateEvent]
-        body = wire_attachment()
+        consumed: list[bytes] = []
+        body = wire_attachment(consumed=consumed)
         await listen(incoming(content=None, attachments=(body,)))
         args = await admit_attachment(adapter, ctx)
         event = args.args[0]
         assert event.payload["attachment"]["unavailable_reason"] == "oversized"
         assert "content_ref" not in event.payload["attachment"]
         assert args.kwargs.get("attachment") is None
-        body.read.assert_not_awaited()
+        assert consumed == []
     finally:
         await adapter.stop()
 
@@ -265,31 +289,38 @@ async def test_gateway_admits_descriptor_only_when_attachment_policy_is_off(gate
     adapter = await started_adapter(gateway, ctx)
     try:
         listen = gateway.listeners[hikari.GuildMessageCreateEvent]
-        body = wire_attachment()
+        consumed: list[bytes] = []
+        body = wire_attachment(consumed=consumed)
         await listen(incoming(content=None, attachments=(body,)))
         args = await admit_attachment(adapter, ctx)
         event = args.args[0]
         assert event.payload["attachment"]["unavailable_reason"] == "policy_disabled"
         assert args.kwargs.get("attachment") is None
-        body.read.assert_not_awaited()
+        assert consumed == []
     finally:
         await adapter.stop()
 
 
-async def test_gateway_refuses_oversize_measured_bodies_after_fetch(gateway):
+async def test_gateway_refuses_oversize_bodies_midstream(gateway):
     import hikari
 
     ctx = context(attachments=attachment_seam({}, max_attachment_bytes=3))
     adapter = await started_adapter(gateway, ctx)
     try:
         listen = gateway.listeners[hikari.GuildMessageCreateEvent]
-        body = wire_attachment(read=AsyncMock(return_value=b"toolong"), size=3)
+        consumed: list[bytes] = []
+        # A lying declared size cannot smuggle an oversized body through:
+        # the accumulator refuses at the first chunk past the ceiling, and
+        # the remaining chunks are never read or buffered.
+        body = wire_attachment(
+            reader=tracked_chunks([b"tool", b"ong", b"and-more"], consumed), size=3
+        )
         await listen(incoming(content=None, attachments=(body,)))
         args = await admit_attachment(adapter, ctx)
         event = args.args[0]
         assert event.payload["attachment"]["unavailable_reason"] == "oversized"
         assert args.kwargs.get("attachment") is None
-        body.read.assert_awaited_once()
+        assert consumed == [b"tool"]
     finally:
         await adapter.stop()
 
@@ -301,7 +332,9 @@ async def test_gateway_admits_fetch_exhausted_when_the_source_fails(gateway):
     adapter = await started_adapter(gateway, ctx)
     try:
         listen = gateway.listeners[hikari.GuildMessageCreateEvent]
-        body = wire_attachment(read=AsyncMock(side_effect=RuntimeError("cdn down")))
+        body = wire_attachment(
+            reader=tracked_chunks([b"hello"], error=RuntimeError("cdn down"))
+        )
         await listen(incoming(content=None, attachments=(body,)))
         args = await admit_attachment(adapter, ctx)
         assert (
@@ -321,11 +354,7 @@ async def test_gateway_bounds_the_attachment_transfer_deadline(gateway):
     try:
         listen = gateway.listeners[hikari.GuildMessageCreateEvent]
 
-        async def slow_read():
-            await asyncio.sleep(1)
-            return b"hello"
-
-        body = wire_attachment(read=slow_read)
+        body = wire_attachment(reader=tracked_chunks([b"hello"], delay=1.0))
         await listen(incoming(content=None, attachments=(body,)))
         args = await admit_attachment(adapter, ctx)
         assert (
@@ -340,13 +369,17 @@ async def test_gateway_bounds_the_attachment_transfer_deadline(gateway):
 async def test_gateway_refuses_the_transfer_when_no_permit_is_free(gateway):
     import hikari
 
+    # A permit held across the whole admission budget exhausts the retry
+    # window: the read never starts, and the honest exhausted descriptor
+    # is the terminal instead of an unbounded retry loop.
     seam = attachment_seam({}, max_concurrent=1)
     ctx = context(attachments=seam)
     adapter = await started_adapter(gateway, ctx)
     try:
         async with seam.permits.acquire():
             listen = gateway.listeners[hikari.GuildMessageCreateEvent]
-            body = wire_attachment()
+            consumed: list[bytes] = []
+            body = wire_attachment(consumed=consumed)
             await listen(incoming(content=None, attachments=(body,)))
             args = await admit_attachment(adapter, ctx)
             assert (
@@ -354,7 +387,69 @@ async def test_gateway_refuses_the_transfer_when_no_permit_is_free(gateway):
                 == "fetch_exhausted"
             )
             assert args.kwargs.get("attachment") is None
-            body.read.assert_not_awaited()
+            assert consumed == []
+    finally:
+        await adapter.stop()
+
+
+async def test_gateway_retries_a_busy_transfer_gate_until_a_permit_frees(gateway):
+    import hikari
+
+    # Permit contention is transient pressure, not a verdict: the read
+    # retries inside the admission's budget and admits with its bytes once
+    # a permit frees, instead of consuming the event as an exhausted
+    # descriptor on the first contention window.
+    seam = attachment_seam(
+        {hello_ref(): b"hello"}, max_concurrent=1, acquire_timeout=0.05
+    )
+    ctx = context(attachments=seam)
+
+    async def hold_then_release():
+        async with seam.permits.acquire():
+            await asyncio.sleep(0.25)
+
+    holder = asyncio.create_task(hold_then_release())
+    adapter = await started_adapter(gateway, ctx)
+    try:
+        listen = gateway.listeners[hikari.GuildMessageCreateEvent]
+        consumed: list[bytes] = []
+        body = wire_attachment(consumed=consumed)
+        await listen(incoming(content=None, attachments=(body,)))
+        args = await admit_attachment(adapter, ctx)
+        assert args.kwargs["attachment"].data == b"hello"
+        assert consumed == [b"hello"]
+    finally:
+        await adapter.stop()
+        holder.cancel()
+
+
+async def test_gateway_retries_a_deadline_cut_mid_read(gateway):
+    import hikari
+
+    # A deadline that cut the first attempt's read is transient budget
+    # pressure: the admission retries the read, and a body that arrives
+    # inside a later attempt admits with its bytes instead of the event
+    # consuming as an exhausted descriptor.
+    ctx = context(attachments=attachment_seam({}, transfer_timeout_seconds=0.05))
+    adapter = await started_adapter(gateway, ctx)
+    try:
+        listen = gateway.listeners[hikari.GuildMessageCreateEvent]
+        consumed: list[bytes] = []
+        attempts = 0
+
+        def cut_then_arrive():
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                return tracked_chunks([b"slow"], consumed, delay=0.2)()
+            return tracked_chunks([b"hello"], consumed)()
+
+        body = wire_attachment(reader=cut_then_arrive)
+        await listen(incoming(content=None, attachments=(body,)))
+        args = await admit_attachment(adapter, ctx)
+        assert attempts == 2
+        assert args.kwargs["attachment"].data == b"hello"
+        assert consumed == [b"hello"]
     finally:
         await adapter.stop()
 

@@ -109,6 +109,19 @@ def attachment_kind(mime_type: object) -> str:
     return "file"
 
 
+class AttachmentFetchRefused(Exception):
+    """One bounded attachment transfer refused with a canonical reason.
+
+    The canonical reason doubles as the descriptor-only ``unavailable_reason``
+    the inbound admission records; the adapter maps it, never the underlying
+    SDK or CDN exception text.
+    """
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 def declared_descriptor(attachment: "NativeAttachment") -> AttachmentDescriptor:
     """Build the wire-declared descriptor for one native attachment."""
     return AttachmentDescriptor(
@@ -125,7 +138,7 @@ def declared_descriptor(attachment: "NativeAttachment") -> AttachmentDescriptor:
 class NativeAttachment:
     """One native message attachment before canonical decode.
 
-    ``read`` is a bounded byte source provided by the SDK boundary; the
+    ``chunks`` is a bounded byte source provided by the SDK boundary; the
     adapter owns the transfer decision and never assumes the bytes exist
     until the source returned them inside the configured budget.
     """
@@ -138,7 +151,7 @@ class NativeAttachment:
         "width",
         "height",
         "duration_ms",
-        "read",
+        "chunks",
     )
 
     def __init__(
@@ -151,7 +164,7 @@ class NativeAttachment:
         width: int | None,
         height: int | None,
         duration_ms: int | None,
-        read: Callable[[], Awaitable[bytes]],
+        chunks: Callable[[], AsyncIterator[bytes]],
     ) -> None:
         self.native_id = native_id
         self.filename = filename
@@ -160,7 +173,7 @@ class NativeAttachment:
         self.width = width
         self.height = height
         self.duration_ms = duration_ms
-        self.read = read
+        self.chunks = chunks
 
 
 @dataclass(frozen=True, slots=True)
@@ -999,7 +1012,11 @@ class DiscordAdapter(AdapterContract):
         per-attachment ceiling never leaves the wire readable, and a fetch
         holds one bounded permit inside the configured transfer deadline.
         A transfer that did not complete admits the descriptor-only event
-        with the honest stable reason instead of guessing at bytes.
+        with the honest stable reason instead of guessing at bytes. A
+        transfer that only ran out of budget — permit contention, a
+        deadline that cut the read — is transient and retries inside this
+        admission's budget, matching core's permit doctrine and the
+        delivery leg's own classification.
         """
         event, attachment, descriptor = work.event, work.attachment, work.descriptor
         if attachment is None or descriptor is None:
@@ -1012,9 +1029,20 @@ class DiscordAdapter(AdapterContract):
             # The declared size refuses before the wire: an attachment that
             # announces itself beyond the ceiling is never downloaded.
             return self._descriptor_only(event, descriptor, "oversized")
-        data = await self._bounded_read(seam, attachment)
-        if data is None:
-            return self._descriptor_only(event, descriptor, "fetch_exhausted")
+        try:
+            data = await self._bounded_read(seam, attachment, ceiling)
+        except AttachmentFetchRefused as refused:
+            return self._descriptor_only(event, descriptor, refused.reason)
+        except TimeoutError as busy:
+            # Permit expiry subclasses TimeoutError, and a deadline that cut
+            # the read mid-body raises the bare family: both are transient
+            # budget pressure core's doctrine keeps out of the terminal
+            # verdict — the delivery leg classifies the same pair transient —
+            # so they re-raise into the admission's retry budget instead of
+            # consuming the event as fetch_exhausted on the first attempt.
+            raise DurableIngressDeferredError(
+                event.event_id, ("transfer_busy",)
+            ) from busy
         if len(data) > ceiling:
             # The measured length is the authority a lying declared size can
             # never override; the bytes are dropped, never stored.
@@ -1039,28 +1067,56 @@ class DiscordAdapter(AdapterContract):
         return resolved, None
 
     async def _bounded_read(
-        self, seam: AttachmentRuntimeSeam, attachment: NativeAttachment
-    ) -> bytes | None:
+        self,
+        seam: AttachmentRuntimeSeam,
+        attachment: NativeAttachment,
+        ceiling: int,
+    ) -> bytes:
         """Read the native attachment's bytes inside the seam's budgets.
 
-        SDK and CDN failures are sanitized into a bounded-transfer outcome;
-        they never propagate with exception text into the canonical stream.
+        The source streams through a running accumulator that refuses once
+        the bytes pass the per-attachment ceiling, so a body beyond the cap
+        is never fully buffered. SDK and CDN failures sanitize into one
+        refused outcome; they never propagate with exception text into the
+        canonical stream.
         """
+        buffer = bytearray()
         try:
             async with seam.permits.acquire():
                 async with asyncio.timeout(seam.policy.transfer_timeout_seconds):
-                    return await attachment.read()
-        except AttachmentTransferPermitTimeoutError:
-            return None
-        except TimeoutError:
-            return None
+                    async for chunk in attachment.chunks():
+                        buffer.extend(chunk)
+                        if len(buffer) > ceiling:
+                            raise AttachmentFetchRefused("oversized")
+        except (AttachmentFetchRefused, TimeoutError):
+            # A refused read stays terminal as raised; the TimeoutError
+            # family — permit expiry subclasses it, the configured deadline
+            # raises it — is transient budget pressure that propagates to
+            # the admission's retry ownership instead of terminalizing.
+            raise
         except Exception:
-            return None
+            raise AttachmentFetchRefused("fetch_exhausted") from None
+        return bytes(buffer)
 
     async def _admit_with_backpressure(self, work: _InboundWork) -> None:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + INGRESS_RETRY_BUDGET
-        event, carried = await self._resolve_inbound_transfer(work)
+        while True:
+            try:
+                event, carried = await self._resolve_inbound_transfer(work)
+            except DurableIngressDeferredError:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    # The transfer stayed budget-blocked past this
+                    # admission's retry window: the honest terminal is the
+                    # exhausted descriptor, not a silent drop.
+                    event, carried = self._descriptor_only(
+                        work.event, work.descriptor, "fetch_exhausted"
+                    )
+                else:
+                    await asyncio.sleep(min(INGRESS_RETRY_INTERVAL, remaining))
+                    continue
+            break
         while True:
             try:
                 await self.admit_inbound(event, "live", attachment=carried)

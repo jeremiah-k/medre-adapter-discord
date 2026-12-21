@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import datetime
 
 import hikari
@@ -29,6 +29,23 @@ RETRYABLE_HTTP_STATUSES = frozenset((500, 502, 503, 504))
 # Discord's error code for an absent message target; other 404 codes identify
 # a different missing resource and never establish the message's state.
 UNKNOWN_MESSAGE_CODE = 10008
+
+
+def attachment_chunks(
+    item: hikari.messages.Attachment,
+) -> Callable[[], AsyncIterator[bytes]]:
+    """Bind one hikari attachment's CDN body as a bounded chunk source.
+
+    The stream context closes with the generator, so a refusal mid-read or
+    a cancelled transfer never leaks an open CDN response.
+    """
+
+    async def chunks() -> AsyncIterator[bytes]:
+        async with item.stream() as reader:
+            async for chunk in reader:
+                yield chunk
+
+    return chunks
 
 
 class _RestLogSanitizer(logging.Filter):
@@ -201,7 +218,7 @@ class DiscordSession:
                             and not isinstance(duration, bool)
                             else None
                         ),
-                        read=item.read,
+                        chunks=attachment_chunks(item),
                     )
                 )
             return tuple(attachments)
