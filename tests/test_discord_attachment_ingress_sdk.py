@@ -403,14 +403,20 @@ async def test_gateway_retries_a_busy_transfer_gate_until_a_permit_frees(gateway
         {hello_ref(): b"hello"}, max_concurrent=1, acquire_timeout=0.05
     )
     ctx = context(attachments=seam)
+    adapter = await started_adapter(gateway, ctx)
+    acquired = asyncio.Event()
 
     async def hold_then_release():
         async with seam.permits.acquire():
+            acquired.set()
             await asyncio.sleep(0.25)
 
     holder = asyncio.create_task(hold_then_release())
-    adapter = await started_adapter(gateway, ctx)
     try:
+        # The permit is provably held before the message arrives: the
+        # first read attempt always meets the busy gate, so the test
+        # deterministically exercises the permit-timeout retry.
+        await acquired.wait()
         listen = gateway.listeners[hikari.GuildMessageCreateEvent]
         consumed: list[bytes] = []
         body = wire_attachment(consumed=consumed)
