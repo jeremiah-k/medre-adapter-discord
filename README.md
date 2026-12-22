@@ -58,8 +58,9 @@ relay's canonical events. Deletions reach the relay one message at a time: a
 moderator's bulk delete never becomes a canonical event. Attachments relay
 natively in both directions: the first attachment of a message becomes a
 `message.file` event carrying its caption, retained bytes upload beside the
-text on delivery, and content the runtime attachment policy refuses — a
-disabled policy, an oversize file, a failed fetch — arrives as a readable
+text on delivery as one multipart file named by the descriptor, and content
+the runtime attachment policy (`attachments.enabled`) refuses — a disabled
+policy, an oversize file, a failed fetch — arrives as a readable
 descriptor instead of bytes.
 
 A message relayed from a Matrix room can appear as `[MA] River: See you at six`. Add an
