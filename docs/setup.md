@@ -137,6 +137,25 @@ identity, so the final A is dropped as a duplicate and B remains the
 last admitted replacement even though Discord shows A — Discord
 provides no transition identity that could separate the edits.
 
+## Troubleshooting
+
+- The relay sees no message content: enable **Message Content Intent** on
+  the Bot page; without it the bot receives empty message bodies.
+- The bot ignores a channel: grant **View Channel**, **Send Messages**,
+  **Add Reactions**, and **Read Message History** in exactly the channels
+  being bridged, and keep each channel ID in `channel_allowlist` as a
+  quoted ID.
+- Attaching a new emoji reports a permanent Discord refusal: the bot
+  lacks **Add Reactions** in the target channel.
+- MEDRE reports unknown send acceptance: Discord deduplicates the send
+  nonce for a limited time; check the destination channel before
+  replaying the message.
+- Messages are missing after an outage: a fresh Gateway session can miss
+  messages while the adapter is offline, and the adapter bounds its
+  ingress queue and counts drops at ingress.
+- A relayed message appears twice: Gateway resume can redeliver a
+  message, and MEDRE deduplicates it by native channel and message ID.
+
 ## Optional: a worked Matrix example
 
 [`examples/matrix-discord.yaml`](../examples/matrix-discord.yaml) pairs a
